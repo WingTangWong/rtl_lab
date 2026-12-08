@@ -1,0 +1,20 @@
+# Reset for the first rising edge; 1 ns per tick by default.
+set rst 1
+set en 0
+periodic clk 5
+run 10
+set rst 0
+set en 1
+run 40
+signals
+history
+watch clk rst en count
+view
+select 10 40
+export counter-slice.csv
+save counter.rtlrun
+back 15
+view
+redo
+replay
+quit

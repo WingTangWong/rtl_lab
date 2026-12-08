@@ -1,0 +1,307 @@
+"""Public API: event-sourced simulation sessions and portable bundles."""
+import copy
+import hashlib
+import importlib.metadata
+import json
+import os
+import platform
+import subprocess
+import sys
+import zipfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path, PurePosixPath
+from .backend import NativeBackend, BackendError
+from .wave import Trace
+
+FORMAT=1
+DIRECTIONS={'input','output','inout','internal','ref','unknown'}
+ENV_KEYS=('LANG','LC_ALL','LC_CTYPE','TZ','PYTHONHASHSEED')
+TOOL_ENV=('PATH','VERILATOR_ROOT','GHDL_PREFIX','CC','CXX','CFLAGS','CXXFLAGS','LDFLAGS','SDKROOT','MACOSX_DEPLOYMENT_TARGET','COCOTB_TRUST_INERTIAL_WRITES')
+
+def _rel(name):
+    p=PurePosixPath(name)
+    if p.is_absolute() or '..' in p.parts or not p.parts or '\\' in str(name): raise ValueError(f'Not a safe project-relative path: {name}')
+    return p.as_posix()
+
+def _count(n, label='ticks', allow_zero=False):
+    if not isinstance(n,int) or isinstance(n,bool) or n < (0 if allow_zero else 1): raise ValueError(f'{label} must be an integer >= {0 if allow_zero else 1}')
+    return n
+
+@dataclass
+class Project:
+    sources: list
+    top: str
+    backend: str='icarus'
+    tick_ps: int=1000
+    seed: int=1
+    includes: list=field(default_factory=list)
+    assets: list=field(default_factory=list)
+    defines: dict=field(default_factory=dict)
+    parameters: dict=field(default_factory=dict)
+    build_args: list=field(default_factory=list)
+    test_args: list=field(default_factory=list)
+    plusargs: list=field(default_factory=list)
+    directions: dict=field(default_factory=dict)
+    environment: dict=field(default_factory=lambda:{k:os.environ[k] for k in ENV_KEYS if k in os.environ})
+    native_waves: bool=False
+
+    def __post_init__(self):
+        self.sources=[_rel(p) for p in self.sources]; self.assets=[_rel(p) for p in self.assets]
+        self.includes=[_rel(p) if str(p)!='.' else '.' for p in self.includes]
+        if not self.sources or not self.top: raise ValueError('Sources and top are required')
+        if self.backend not in ('icarus','verilator','ghdl'): raise ValueError('Unsupported backend')
+        _count(self.tick_ps,'tick_ps'); _count(self.seed,'seed',True)
+        if set(self.directions.values())-DIRECTIONS: raise ValueError('Invalid direction override')
+        if any(k.startswith(('RTL_LAB_','COCOTB_')) or k in ('GUI','WAVES','PYTHONPATH') for k in self.environment): raise ValueError('Reserved worker environment variable')
+        if self.backend=='ghdl' and (self.includes or self.defines): raise ValueError('GHDL does not accept SV includes/defines')
+        if not all(isinstance(k,str) and isinstance(v,str) for k,v in self.environment.items()): raise ValueError('Environment must contain strings')
+
+    @classmethod
+    def from_files(cls, source, *, root=None, top=None, backend=None, **kwargs):
+        paths=[Path(source)] if isinstance(source,(str,Path)) else [Path(p) for p in source]
+        root=Path(root).resolve() if root else paths[0].resolve().parent
+        rels=[p.resolve().relative_to(root).as_posix() for p in paths]
+        if backend is None: backend='ghdl' if paths[0].suffix.lower() in ('.vhd','.vhdl') else 'icarus'
+        return cls(rels,top or paths[0].stem,backend,**kwargs),root
+
+    def snapshot(self, root):
+        root=Path(root).resolve(); files={}
+        def add(rel):
+            p=(root/rel).resolve(); p.relative_to(root)
+            files[rel]=p.read_bytes()
+        for n in [*self.sources,*self.assets]: add(n)
+        # Include trees are restricted to recognized HDL headers/sources; explicit
+        # assets capture ROM files and other non-HDL input resources.
+        for inc in self.includes:
+            folder=(root/inc).resolve(); folder.relative_to(root)
+            if not folder.is_dir(): raise ValueError(f'Missing include directory: {inc}')
+            for p in sorted(folder.rglob('*')):
+                if p.is_file() and p.suffix.lower() in ('.v','.vh','.sv','.svh','.inc'):
+                    add(p.relative_to(root).as_posix())
+        # Common same-directory include headers without accidentally compiling them.
+        if self.backend!='ghdl':
+            for source in self.sources:
+                for p in sorted((root/source).parent.iterdir()):
+                    if p.is_file() and p.suffix.lower() in ('.vh','.svh','.inc'):
+                        add(p.relative_to(root).as_posix())
+        return files
+
+@dataclass(frozen=True)
+class Cursor:
+    index: int=0     # number of fully executed commands
+    offset: int=0    # ticks executed inside next run command
+
+
+def fingerprint(files): return {n:hashlib.sha256(b).hexdigest() for n,b in sorted(files.items())}
+
+def provenance(project):
+    result={'platform':platform.platform(),'python':sys.version.split()[0],'environment':{k:os.environ[k] for k in TOOL_ENV if k in os.environ},'tools':{}}
+    for name in ('cocotb','pyslang','prompt-toolkit'):
+        try: result['tools'][name]=importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError: pass
+    exe={'icarus':'iverilog','verilator':'verilator','ghdl':'ghdl'}[project.backend]
+    for name,args in [(exe,['-V'] if exe=='iverilog' else ['--version'])]+([('vvp',['-V'])] if exe=='iverilog' else []):
+        try:
+            p=subprocess.run([name,*args],capture_output=True,text=True,timeout=5,env={**os.environ,**project.environment}); result['tools'][name]=(p.stdout+'\n'+p.stderr).strip()
+        except (OSError,subprocess.TimeoutExpired): result['tools'][name]='unavailable'
+    return result
+
+class Session:
+    """One resident simulator. Journal is authoritative, waveform is derived.
+
+    All time is integral ticks. A set/periodic command stages a write for the
+    following tick. Undo/seek recreate a simulator and replay the desired prefix.
+    Not thread-safe: serialize public API calls.
+    """
+    def __init__(self, project, files, *, backend_factory=NativeBackend, timeout=120, root=None, _journal=None, _cursor=None):
+        self.project=copy.deepcopy(project); self.files={_rel(k):bytes(v) for k,v in files.items()}; self.root=Path(root) if root else None
+        for p in self.project.sources+self.project.assets:
+            if p not in self.files: raise ValueError(f'Missing project file {p}')
+        self._factory=backend_factory; self.timeout=timeout; self.backend=None
+        self.journal=copy.deepcopy(_journal) if _journal is not None else []; self.cursor=Cursor(); self.trace=Trace(); self.audit=[]; self.warnings=[]; self.last_error=''; self.view={}
+        self.provenance=provenance(self.project); self.saved_provenance=None
+        self._replace(self.project,self.files,_cursor or Cursor())
+
+    @classmethod
+    def load(cls, source, *, root=None, top=None, backend=None, timeout=120, backend_factory=NativeBackend, **kwargs):
+        project,root=Project.from_files(source,root=root,top=top,backend=backend,**kwargs)
+        return cls(project,project.snapshot(root),root=root,timeout=timeout,backend_factory=backend_factory)
+
+    @property
+    def time(self): return self.trace.end
+    @property
+    def signals(self): return self.trace.signals
+    @property
+    def values(self): return {n:self.trace.value(n,self.time) for n in self.signals}
+    @property
+    def can_redo(self): return self.cursor.index<len(self.journal)
+
+    def _normalize(self,name,value):
+        m=self.signals.get(name)
+        if not m or not m.get('writable'): raise ValueError(f'{name}: not a visible input/inout; inspect signals or configure directions')
+        if isinstance(value,str):
+            s=value.strip().replace('_',''); lower=s.lower()
+            if lower.startswith(('0x','0b','0o')): value=int(s,0)
+            elif lower.isdecimal() or (lower.startswith('-') and lower[1:].isdecimal()): value=int(s,10)
+            elif s and all(c in '01XZUWLH-' for c in s.upper()): value=s.upper()
+            else: raise ValueError(f'Invalid signal value {value!r}')
+        if m['kind']=='integer':
+            if not isinstance(value,int): raise ValueError('Integer handle requires an integer')
+            return str(value)
+        width=m['width']
+        if isinstance(value,int):
+            if not 0<=value<(1<<width): raise ValueError(f'Value does not fit unsigned {width} bits')
+            return format(value,f'0{width}b')
+        if not isinstance(value,str) or len(value)!=width: raise ValueError(f'Expected exactly {width} logic characters')
+        return value
+
+    def _start(self,project,files):
+        b=self._factory(asdict(project),files,timeout=self.timeout)
+        tr=Trace(b.initial['signals']); tr.append(0,b.initial['values']); return b,tr,list(b.initial.get('warnings',[]))
+
+    @staticmethod
+    def _apply(b,tr,cmd):
+        r=b.request(cmd)
+        if cmd['op']=='run':
+            for t,diff in r['changes']: tr.append(t,diff)
+            tr.append(r['time'],r['values'])
+        return r
+
+    def _prefix(self,cursor):
+        out=copy.deepcopy(self.journal[:cursor.index]);
+        if cursor.offset: out.append({'op':'run','ticks':cursor.offset})
+        return out
+
+    def _validate_cursor(self,c):
+        _count(c.index,'command index',True); _count(c.offset,'partial ticks',True)
+        if c.index>len(self.journal): raise ValueError('Cursor beyond journal')
+        if c.offset:
+            if c.index==len(self.journal) or self.journal[c.index]['op']!='run' or c.offset>=self.journal[c.index]['ticks']: raise ValueError('Invalid partial-run cursor')
+
+    def _replace(self,project,files,cursor):
+        self._validate_cursor(cursor)
+        b=None
+        try:
+            b,tr,warnings=self._start(project,files)
+            for cmd in self._prefix(cursor): self._apply(b,tr,cmd)
+        except BaseException as e:
+            if b: b.close(graceful=False)
+            self.last_error=str(e); raise
+        old=self.backend; self.backend=b; self.trace=tr; self.cursor=cursor; self.warnings=warnings
+        self.project=copy.deepcopy(project); self.files=dict(files)
+        if old: old.close()
+
+    def _record(self,cmd):
+        if self.backend is None: raise BackendError('Simulator unavailable; use replay to recover')
+        try: r=self._apply(self.backend,self.trace,cmd)
+        except BaseException as e:
+            self.last_error=str(e)
+            # Keep committed history intact. Recover only from journal, never from
+            # an uncertain native process state after an interrupted command.
+            self.backend.close(graceful=False); self.backend=None
+            raise
+        if self.can_redo:
+            self.audit.append({'op':'branch','cursor':asdict(self.cursor),'discarded':copy.deepcopy(self.journal[self.cursor.index:])})
+        self.journal=self._prefix(self.cursor)+[copy.deepcopy(cmd)]; self.cursor=Cursor(len(self.journal)); self.audit.append(copy.deepcopy(cmd))
+        return r
+
+    def set(self,name,value):
+        return self._record({'op':'set','name':name,'value':self._normalize(name,value)})
+    def set_bits(self,name,bits):
+        # Explicit bitstring avoids interpreting '1010' as decimal 1010.
+        bits=bits.replace('_','').upper(); m=self.signals.get(name,{})
+        if not m.get('writable') or m.get('kind')!='logic' or len(bits)!=m.get('width') or any(c not in '01XZUWLH-' for c in bits): raise ValueError('Invalid logic bitstring or signal')
+        return self._record({'op':'set','name':name,'value':bits})
+    def periodic(self,name,half_period,low=0,high=1):
+        return self._record({'op':'periodic','name':name,'half':_count(half_period,'half-period'),'low':self._normalize(name,low),'high':self._normalize(name,high)})
+    set_periodic=periodic
+    def stop(self,name):
+        if not self.signals.get(name,{}).get('writable'): raise ValueError(f'{name}: not a visible input/inout')
+        return self._record({'op':'stop','name':name})
+    def run(self,ticks=1): return self._record({'op':'run','ticks':_count(ticks)})
+    step=run
+    def get(self,name):
+        if name not in self.signals: raise KeyError(name)
+        return self.trace.value(name,self.time)
+    def seek(self,index,offset=0):
+        c=Cursor(index,offset); self._replace(self.project,self.files,c); self.audit.append({'op':'seek','cursor':asdict(c)}); return c
+    def seek_time(self,tick):
+        _count(tick,'time',True); elapsed=0; idx=0
+        # Latest journal boundary at a given tick, including zero-time actions.
+        for i,cmd in enumerate(self.journal):
+            if cmd['op']=='run':
+                n=cmd['ticks']
+                if elapsed+n>tick:
+                    return self.seek(i,tick-elapsed)
+                elapsed+=n
+            idx=i+1
+        if tick!=elapsed: raise ValueError('Time beyond journal')
+        return self.seek(idx)
+    def undo(self,steps=1):
+        _count(steps,'steps'); return self.seek(max(0,self.cursor.index-steps+(1 if self.cursor.offset else 0)))
+    def redo(self,steps=1):
+        _count(steps,'steps'); return self.seek(min(len(self.journal),self.cursor.index+steps))
+    def rewind(self,ticks=1):
+        _count(ticks); return self.seek_time(max(0,self.time-ticks))
+    def replay(self,*,verify=True):
+        expected=self.trace.as_dict(); self._replace(self.project,self.files,self.cursor)
+        equal=self.trace.as_dict()==expected; self.audit.append({'op':'replay','matched':equal})
+        if verify and not equal: raise RuntimeError('Replay diverged from recorded waveform; see current trace and provenance')
+        return equal
+    def rebuild(self,root=None):
+        root=Path(root) if root is not None else self.root
+        if root is None: raise ValueError('Rebuild requires a project source directory')
+        files=self.project.snapshot(root); expected=self.trace.as_dict(); self._replace(self.project,files,self.cursor)
+        self.root=root; self.provenance=provenance(self.project); equal=self.trace.as_dict()==expected
+        self.audit.append({'op':'rebuild','hashes':fingerprint(files),'matched':equal}); return equal
+    def export(self,path,*,start=0,end=None,names=None):
+        return self.trace.export(path,tick_ps=self.project.tick_ps,start=start,end=end,names=names)
+    def export_native(self,path):
+        """Replay the active prefix in a disposable tracing-enabled worker.
+
+        Produces the engine's own waveform, which can include events between
+        lab sampling ticks. It does not modify the live session.
+        """
+        project=copy.deepcopy(self.project); project.native_waves=True
+        b,tr,_=self._start(project,self.files)
+        try:
+            for cmd in self._prefix(self.cursor): self._apply(b,tr,cmd)
+            if tr.as_dict()!=self.trace.as_dict(): raise RuntimeError('Native-trace replay diverged from recorded samples')
+            return b.export_native(path,project.backend,project.top)
+        finally: b.close()
+    def save(self,path):
+        path=Path(path); meta={'format':FORMAT,'project':asdict(self.project),'hashes':fingerprint(self.files),'journal':self.journal,'cursor':asdict(self.cursor),'audit':self.audit,'trace':self.trace.as_dict(),'provenance':self.provenance,'view':self.view}
+        # Atomic replacement in destination directory.
+        import tempfile
+        with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as tmp: temp=Path(tmp.name)
+        try:
+            with zipfile.ZipFile(temp,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                z.writestr('run.json',json.dumps(meta,indent=2))
+                for n,b in self.files.items(): z.writestr('sources/'+n,b)
+            os.replace(temp,path)
+        finally: temp.unlink(missing_ok=True)
+        return path
+    @classmethod
+    def restore(cls,path,*,verify=True,backend_factory=NativeBackend,timeout=120):
+        with zipfile.ZipFile(path) as z:
+            m=json.loads(z.read('run.json'))
+            if m['format']!=FORMAT: raise ValueError('Unsupported bundle format')
+            files={_rel(n):z.read('sources/'+_rel(n)) for n in m['hashes']}
+            if fingerprint(files)!=m['hashes']: raise ValueError('Bundle source hashes differ')
+        s=cls(Project(**m['project']),files,backend_factory=backend_factory,timeout=timeout,_journal=m['journal'],_cursor=Cursor(**m['cursor']))
+        try:
+            s.audit=m.get('audit',[]); s.view=m.get('view',{}); s.saved_provenance=m['provenance']
+            if verify and s.trace.as_dict()!=m['trace']: raise RuntimeError('Restored simulation differs from saved waveform')
+            if s.provenance!=s.saved_provenance: s.warnings.append('Saved and current tool/environment provenance differ; check both before assuming reproducibility.')
+            return s
+        except BaseException:
+            s.close(); raise
+    @staticmethod
+    def read_trace(path):
+        with zipfile.ZipFile(path) as z: m=json.loads(z.read('run.json'))
+        if m['format']!=FORMAT: raise ValueError('Unsupported bundle format')
+        return Trace.from_dict(m['trace']),m['project']['tick_ps'],m.get('view',{})
+    def close(self):
+        if self.backend: self.backend.close(); self.backend=None
+    def __enter__(self): return self
+    def __exit__(self,*exc): self.close()

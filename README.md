@@ -1,0 +1,240 @@
+# RTL Lab 0.1.0
+
+A Python-first interactive HDL laboratory: **one library, a command shell, and a terminal waveform workbench.** No custom HDL interpreter, generated DPI wrappers, C++ bindings, or line editor.
+
+**Status:** initial implementation. The pure Python core has been exercised with a deterministic test double; real simulator integration tests are included but were not run in the authoring environment. Try Icarus first on macOS. Do not mistake the test double for a production backend.
+
+## 1. Install on macOS
+
+```sh
+brew install icarus-verilog verilator ghdl
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[sv,test]'
+```
+
+Only the chosen simulator needs to be installed. Verilator also requires its native build toolchain. The `sv` extra installs the PySlang parser for SystemVerilog port directions and static declarations. Cocotb 2.0.x is pinned because its runner interface is experimental. Python >= 3.10; this implementation targets macOS/Linux.
+
+## 2. First run
+
+```sh
+rtl-lab load examples/counter.sv --tui
+```
+
+By default `.sv` and `.v` use Icarus, `.vhd`/`.vhdl` use GHDL, and the top module/entity defaults to the first source's filename stem. Select another engine explicitly:
+
+```sh
+rtl-lab load examples/counter.sv --backend verilator --top counter --tui
+rtl-lab load examples/counter.vhd --backend ghdl --top counter --tui
+```
+
+If static port discovery fails, unknown directions are intentionally not writable. Supply explicit port metadata to continue the initial experiment:
+
+```sh
+rtl-lab load examples/counter.sv --tui \
+    --direction clk=input --direction rst=input \
+    --direction en=input --direction count=output
+```
+
+Without `--tui`, use the standard prompt-toolkit REPL. Both have normal editable input, history, completion and paste support. The TUI shows a live waveform pane and a separate scrollable log. Commands execute in a worker thread, and the simulator itself runs in a separate process.
+
+At the prompt:
+
+```text
+signals
+set rst 1
+set en 0
+periodic clk 5
+run 10
+set rst 0
+set en 1
+run 40
+get count
+watch clk rst en count next_count
+view
+```
+
+The counter should be `0100` at tick 50 (four enabled rising edges). `next_count` is viewable if the simulator exposes it; if the backend hides it, leave it out of the watch list or inspect `signals` first.
+
+### Time semantics (important)
+
+- One tick defaults to 1 ns (`--tick-ps 1000`); set `--tick-ps 1` for picosecond resolution. The chosen tick must be representable by the simulator's resolution.
+- `set` stages a write for the *next* tick. This makes multiple writes before one `run` simultaneous and permits consistent handling of read-only simulation phases.
+- `run 1` advances one tick, applies scheduled writes, and reads settled values after HDL delta cycles.
+- `periodic clk 5` drives low at the next tick, then alternates every five ticks; the full period is ten ticks. A manual `set` on the same signal cancels its oscillator.
+- `stop clk` cancels periodic transitions and any pending write, leaving the current driven value unchanged.
+- This is not wall-clock time. The worker waits for commands without advancing the simulation.
+
+## 3. Time travel and replay
+
+```text
+history              # zero-based command indices and active cursor
+undo                 # go back one journal command
+redo                 # go forward one journal command
+back 7               # rewind seven ticks, even inside a prior run
+seek 6 7             # six whole commands, then seven ticks of command 6
+seek 6               # exact boundary after six commands
+goto 30              # latest command boundary/partial run at tick 30
+replay               # rerun current prefix and compare the complete sampled trace
+rebuild              # reread source files and replay; report whether trace matches
+```
+
+Undo and redo are not inverse arithmetic or signal-value restoration. The controller starts a fresh simulation and replays the exact active command prefix. A cursor `(index, offset)` can point into a `run` command. Issuing a new state-changing command at an earlier cursor creates a branch, dropping the redo tail from the active journal while retaining its command list in the audit log. Whole-command undo is useful for zero-time changes to pending stimulus. Time-based seek selects the latest applicable zero-time commands at the requested tick.
+
+Successful replay restores registers, pending HDL events, staged writes and clock phase through re-execution. A failed rebuild leaves the prior live simulator untouched. An interrupted native command invalidates that worker; `replay` reconstructs the last committed state. Each restart currently rebuilds the native model; a content-addressed compile cache is a later optimization.
+
+## 4. Visualization and exporting
+
+```text
+watch all
+watch ports
+watch clk count
+speed 1
+speed 2
+speed 4
+speed 8
+scroll left 4
+scroll right
+zoom out
+zoom in
+tail
+select 10 40
+export counter-slice.csv
+export counter-slice.json 10 40 clk count
+export counter-slice.vcd 10 40 clk count
+```
+
+TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, Ctrl-W focus panes, Ctrl-Q quit. The waveform uses `_`/`‾` for low/high, `│` for transitions (including transitions within zoomed-out columns), `x`/`z` for unknown/high impedance, `=` for stable buses, and `·` for missing samples. The numeric label at the right is the most recent recorded value. Zoom and watch changes are UI-only and do not touch simulation state. Use `get` for current values and the CSV/JSON exports for exact sampled bus values.
+
+A selected slice includes the value at its start and all sampled transitions up to and including its end. CSV retains original ticks and time in ps; JSON records the origin tick and rebased samples; VCD rebases the selected interval to 0 ps and preserves hierarchy where possible. VCD supports four logic states only, so VHDL nine-state values are mapped to four states for VCD; CSV/JSON preserve the original strings. The interactive trace samples settled values at every tick, not every simulator delta cycle. Sub-tick changes can be lost from the interactive trace.
+
+For a full native waveform, replay the active journal prefix in a separate tracing-enabled worker, finalize it, and copy out the simulator's own file:
+
+```text
+native full.fst       # Icarus
+native full.vcd       # Verilator
+native full.ghw       # GHDL
+```
+
+Native output and exposure depend on simulator capabilities. The native export is not a native checkpoint or the source of the interactive trace. Native trace generation is covered by optional integration tests, not validated in this environment.
+
+## 5. Portable run bundles
+
+```text
+save session.rtlrun
+```
+
+The file is a ZIP with a JSON manifest and source bytes, not a pickled Python object or a native memory dump:
+
+```text
+session.rtlrun
+├── run.json
+└── sources/
+    └── counter.sv
+```
+
+`run.json` includes format version, backend and top, ordered sources, hashes, build/test arguments, generics/parameters, include paths, defined macros, seed, plusargs, tick resolution, explicitly captured environment, relevant host tool environment, tool versions, command journal, active cursor, audit log, sparse sampled trace, signal metadata and view settings. The CLI audit includes raw commands; the replay journal only includes state-changing commands. Declared assets and common HDL include headers are bundled, but no arbitrary project tree is copied by default. The recorded seed is passed to Cocotb; simulator-specific random seeds should additionally be configured with the engine's own options where applicable. Saved tool/environment provenance is compared on restore. Full environment and secret values are not harvested; explicitly supplied `--env` values are stored in clear text in the bundle, so do not include secrets.
+
+Inspect or export a saved trace *without any HDL simulator*:
+
+```sh
+rtl-lab view session.rtlrun --signals clk count
+rtl-lab export session.rtlrun slice.csv --start 10 --end 40 --signals clk count
+```
+
+Resume simulation:
+
+```sh
+rtl-lab restore session.rtlrun --tui
+```
+
+The default restore validates hashes and compares the replayed trace with the saved trace. `--allow-divergence` permits a replay that differs, e.g. due to a different simulator version. Portability means replayable input plus inspectable output, not identical execution across different engines, OSes or external side effects. Arbitrary file I/O, foreign interfaces, host clocks, external stimulus and simulator-specific uninitialized-state behavior can make a run nondeterministic. Use trusted HDL and archives: restoring an archive compiles and executes its design and options. Native process isolation is a stability boundary, not an OS sandbox.
+
+## 6. Import as a module
+
+```python
+from rtl_lab import Session, Cursor
+
+with Session.load('examples/counter.sv', backend='icarus') as sim:
+    print(sim.signals)
+    sim.set('rst', 1)
+    sim.set('en', 0)
+    sim.periodic('clk', half_period=5)
+    sim.run(10)
+    sim.set('rst', 0)
+    sim.set('en', 1)
+    sim.run(40)
+    print(sim.time, sim.get('count'))
+    assert sim.replay()
+    sim.seek_time(30)
+    print(sim.get('count'))
+    sim.redo()
+    sim.export('slice.csv', start=10, end=40, names=['clk','count'])
+    sim.save('counter.rtlrun')
+
+with Session.restore('counter.rtlrun') as sim:
+    sim.run(10)
+```
+
+API methods: `load`, `set`, `set_bits`, `get`, `run`/`step`, `periodic`/`set_periodic`, `stop`, `undo`, `redo`, `seek`, `seek_time`, `rewind`, `replay`, `rebuild`, `save`, `restore`, `export`, `export_native`, `close`; properties `signals`, `values`, `time`, `trace`, `journal`, `cursor`, `audit`, `warnings`, `can_redo`. Values are logic strings or decimal integer strings, not silently coerced to Python booleans. Use explicit `0b` for binary numeric input or `set_bits` for exact bitstrings. Only known visible top-level inputs/inouts can be driven by default. Ports with uncertain direction remain unknown rather than guessed.
+
+Multi-file designs (sources in build order; includes and assets relative to root):
+
+```python
+with Session.load(['rtl/pkg.sv', 'rtl/top.sv'], root='.', top='top',
+                  includes=['rtl/include'], assets=['rom.hex'],
+                  defines={'FEATURE': 1}, parameters={'WIDTH': 8}) as sim:
+    print(sim.signals)
+```
+
+The initial bundle captures these source bytes. Rebuild from edited original files with `sim.rebuild()`; after restoring a bundle, explicitly provide the source root when rebuilding against edited disk files.
+
+Batch mode (same command syntax, no TUI):
+
+```sh
+rtl-lab load examples/counter.sv --script examples/counter.commands
+```
+
+## 7. Internal layout
+
+```text
+rtl_lab/
+├── session.py     # public module interface, journal, cursor, bundles
+├── backend.py     # isolated runner process, socket protocol, full diagnostics
+├── launch.py      # standard Cocotb runner, simulator flags, source metadata
+├── worker.py      # resident Cocotb coroutine, handles, drives, timing
+├── metadata.py    # PySlang and GHDL static port discovery
+├── wave.py        # sparse trace, viewport, CSV/JSON/VCD slice exports
+└── cli.py         # standard prompt-toolkit REPL and TUI
+```
+
+Architecture:
+
+```text
+ Python API / REPL / TUI
+            |
+       Session (journal, cursor, trace, bundle)
+            |
+       NativeBackend (JSON lines over loopback socket)
+            |
+       isolated launch process (Cocotb runner, metadata)
+            |
+       resident Cocotb test (simulator handles)
+            |
+       Icarus | Verilator | GHDL
+```
+
+The simulator compiles the HDL and performs every hardware operation. PySlang and GHDL metadata annotate live handles and known missing declarations. There is no separate HDL lexer, simulator, VCD parser, unsafe FFI or custom command editor here. Runtime probes are observation filters on already exposed handles; changing the watch list does not restart the engine. Internal HDL variables/arrays/generate constructs can be unavailable due to optimization or simulator limitations. The initial implementation enumerates scalar logic, packed logic arrays, and integer handles; it is not a complete introspection or force/release engine. VHDL static metadata is currently top-level ports only. SV static metadata includes ordinary instance, variable and net declarations when the parser resolves them; not every declaration is represented.
+
+## 8. Test and validation status
+
+```sh
+python -m pytest -q
+python -m pytest -q tests/test_native.py
+```
+
+Core tests cover replay, whole/partial rollback, branching, save/restore with staged writes and active oscillators, rebuild transactionality, integrity checks, unknown-state export, and view selection. Native smoke tests require Cocotb and the selected simulator. On the authoring host, 10 core tests passed and the three native smoke cases were skipped because no HDL executables or Cocotb were installed. The TUI was syntax/import checked, not manually exercised in a real interactive terminal.
+
+The deliberately conservative initial implementation samples every signal every tick. This is appropriate for educational designs but not optimized for large designs or millisecond runs at picosecond precision. Undo currently restarts and recompiles rather than using simulator-specific native checkpoints. Native backends, parser coverage, TUI focus behavior, and raw trace output must be exercised on the target host before calling this production ready.
+
+References: [Cocotb 2.0.1 runner](https://docs.cocotb.org/en/v2.0.1/runner.html), [Cocotb handle API](https://docs.cocotb.org/en/v2.0.1/library_reference.html), [Slang](https://sv-lang.com/user-manual.html), [GHDL command reference](https://ghdl.github.io/ghdl/using/CommandReference.html), [prompt-toolkit](https://python-prompt-toolkit.readthedocs.io/).
