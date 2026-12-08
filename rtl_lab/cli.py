@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 from dataclasses import asdict
 from .session import Session
-from .wave import Viewport
+from .wave import Viewport, plain_text, formatted_text
+from prompt_toolkit.lexers import Lexer
 
 HELP='''Simulation (time is in ticks; set stages a write until the next tick):
   signals                         list ports, internals and unavailable declarations
@@ -31,14 +32,44 @@ Waveform view (no impact on simulated state):
   watch NAME [NAME ...] | watch all | watch ports
   speed 1|2|4|8                   horizontal scroll multiplier
   scroll left|right [N]           move N scroll increments
-  zoom in|out                      halve/double ticks per character
+  zoom in|out                      zoom time; magnify individual ticks as needed
+  height N                         default waveform row height (1..8)
+  height NAME N|default            override/reset a single signal row height
+  format bin|hex|dec|signed|oct     default multi-bit value display format
+  format NAME FORMAT|default      override/reset format for a single signal
+  colors on|off|toggle             toggle waveform colors
   tail                             follow latest time
   select START END                mark inclusive time slice (ticks)
   export FILE.csv|json|vcd [START END [NAME ...]]
                                   default: selected interval and watched signals
   help | quit
-TUI keys: F2/F3 scroll, F4/F5 zoom, F6 cycle speed, F7 follow, F8 help.
+TUI keys: F2/F3 scroll, F4/F5 zoom, F6 cycle speed, F7 follow, F8 help, F9 colors.
 '''
+
+COMMANDS = 'signals set bits get run step periodic stop history undo redo seek goto back replay rebuild save logs native view watch speed scroll zoom height format colors tail select export help quit'.split()
+
+class WaveLexer(Lexer):
+    """Decorate a normal read-only prompt_toolkit buffer without inserting ANSI codes."""
+    def __init__(self):
+        self.lines=[]; self.text=''; self.revision=0
+    def update(self, lines):
+        self.lines=lines; self.text=plain_text(lines); self.revision+=1
+        return self.text
+    def invalidation_hash(self): return self.revision
+    def lex_document(self, document):
+        if document.text != self.text:
+            return lambda i: [('',document.lines[i])]
+        rows=self.lines
+        return lambda i: rows[i] if 0<=i<len(rows) else []
+
+
+def print_wave(lines):
+    if sys.stdout.isatty():
+        from prompt_toolkit import print_formatted_text
+        from prompt_toolkit.formatted_text import FormattedText
+        print_formatted_text(FormattedText(formatted_text(lines)))
+    else:
+        print(plain_text(lines))
 
 class Console:
     def __init__(self, session):
@@ -51,10 +82,13 @@ class Console:
     def names(self):
         if self.watched is not None: return [n for n in self.watched if n in self.s.signals]
         return [n for n,m in self.s.signals.items() if m.get('visible')]
-    def render(self,width=None):
+    def render_lines(self,width=None):
         width=width or shutil.get_terminal_size((100,30)).columns
-        self.v.columns=max(8,width-40)
-        return self.v.render(self.s.trace,self.names(),self.s.project.tick_ps)
+        names=self.names()
+        self.v.fit_width(self.s.trace,names,width)
+        return self.v.render_lines(self.s.trace,names,self.s.project.tick_ps)
+    def render(self,width=None):
+        return plain_text(self.render_lines(width))
     def _n(self,args,i,default=None): return int(args[i]) if len(args)>i else default
     def execute_many(self,text):
         results=[]
@@ -69,10 +103,10 @@ class Console:
         cmd=a.pop(0).lower(); s=self.s
         s.audit.append({'op':'user_command','text':line})
         counts={k:(0,0) for k in ('signals','history','replay','logs','view','tail','help','quit','exit')}
-        counts.update({k:(1,1) for k in ('get','stop','goto','save','native','speed','zoom')})
+        counts.update({k:(1,1) for k in ('get','stop','goto','save','native','speed','zoom','colors','color')})
         counts.update({k:(0,1) for k in ('run','step','undo','redo','back','rebuild')})
         counts.update({k:(2,2) for k in ('set','bits','select')})
-        counts.update({'seek':(1,2),'scroll':(1,2),'watch':(1,10**9),'export':(1,10**9),'periodic':(2,4),'set-periodic':(2,4)})
+        counts.update({'height':(1,2),'format':(1,2),'seek':(1,2),'scroll':(1,2),'watch':(1,10**9),'export':(1,10**9),'periodic':(2,4),'set-periodic':(2,4)})
         if cmd in counts and not counts[cmd][0]<=len(a)<=counts[cmd][1]: raise ValueError(f'Wrong number of arguments for {cmd}; enter help')
         if cmd in ('periodic','set-periodic') and len(a)==3: raise ValueError('Specify both low and high values, or neither')
         if cmd=='export' and len(a)==2: raise ValueError('Specify both start and end, or neither')
@@ -118,6 +152,17 @@ class Console:
         if cmd=='zoom':
             if a[0] not in ('in','out'): raise ValueError('zoom in or out')
             self.v.zoom(1 if a[0]=='out' else -1,s.time); return self.render()
+        if cmd in ('height','format'):
+            name=a[0] if len(a)==2 else None
+            if name is not None and name not in s.signals: raise KeyError(name)
+            if cmd=='height': self.v.set_height(a[-1].lower(),name)
+            else: self.v.set_format(a[-1].lower(),name)
+            return self.render()
+        if cmd in ('colors','color'):
+            mode=a[0].lower()
+            if mode not in ('on','off','toggle'): raise ValueError('colors on, off or toggle')
+            self.v.colors=not self.v.colors if mode=='toggle' else mode=='on'
+            return self.render()
         if cmd=='tail': self.v.tail(s.time); return self.render()
         if cmd=='select':
             start,end=map(int,a)
@@ -132,13 +177,14 @@ def repl(console):
     from prompt_toolkit import PromptSession
     from prompt_toolkit.completion import WordCompleter
     from prompt_toolkit.history import InMemoryHistory
-    commands='signals set bits get run step periodic stop history undo redo seek goto back replay rebuild save logs native view watch speed scroll zoom tail select export help quit'.split()
-    p=PromptSession(history=InMemoryHistory(),completer=WordCompleter(commands+list(console.s.signals),ignore_case=True))
-    print(console.render()); print('Type help for commands.')
+    p=PromptSession(history=InMemoryHistory(),completer=WordCompleter(COMMANDS+list(console.s.signals),ignore_case=True))
+    print_wave(console.render_lines()); print('Type help for commands.')
     while True:
         try:
             line=p.prompt(f'rtl[{console.s.time}]> '); out=console.execute_many(line)
-            if out: print(out)
+            if out:
+                if out.startswith('ticks ') and out==console.render(): print_wave(console.render_lines())
+                else: print(out)
         except EOFError: return
         except KeyboardInterrupt: print('\nInterrupted (use replay if simulator was stopped)')
         except Exception as e: print(f'Error: {e}',file=sys.stderr)
@@ -153,11 +199,12 @@ def tui(console):
     from prompt_toolkit.history import InMemoryHistory
     from prompt_toolkit.completion import WordCompleter
     from prompt_toolkit.document import Document
-    from prompt_toolkit.filters import has_focus
+    from prompt_toolkit.lexers import DynamicLexer
     import threading
-    wave=TextArea(text='',read_only=True,scrollbar=True,wrap_lines=False)
+    wave_lexer=WaveLexer()
+    wave=TextArea(text='',read_only=True,scrollbar=True,wrap_lines=False,lexer=DynamicLexer(lambda: wave_lexer))
     log=TextArea(text='Type help for commands.\n',height=10,read_only=True,scrollbar=True,wrap_lines=True)
-    entry=TextArea(height=1,prompt='rtl> ',multiline=False,history=InMemoryHistory(),completer=WordCompleter('signals set bits get run step periodic stop history undo redo seek goto back replay rebuild save logs native view watch speed scroll zoom tail select export help quit'.split()+list(console.s.signals)))
+    entry=TextArea(height=1,prompt='rtl> ',multiline=False,history=InMemoryHistory(),completer=WordCompleter(COMMANDS+list(console.s.signals)))
     status={'busy':False,'last_width':0}
     bindings=KeyBindings()
     def put(area,text,append=False):
@@ -165,9 +212,18 @@ def tui(console):
         # No custom text input implementation; prompt_toolkit owns cursor and buffer.
         area.buffer.set_document(Document(full,len(full) if append else 0),bypass_readonly=True)
     def header():
-        return f' RTL LAB | {console.s.project.top} | {"working..." if status["busy"] else "ready"} | F2/F3 pan F4/F5 zoom F6 speed F7 tail F8 help Ctrl-W focus Ctrl-Q quit '
+        return f' RTL LAB | {console.s.project.top} | {"working..." if status["busy"] else "ready"} | F2/F3 pan F4/F5 zoom F6 speed F7 tail F8 help F9 colors Ctrl-W focus Ctrl-Q quit '
     def refresh():
-        put(wave,console.render(app.output.get_size().columns)); app.invalidate()
+        width=app.output.get_size().columns
+        status['last_width']=width
+        old=wave.buffer.document
+        text=wave_lexer.update(console.render_lines(max(1,width-1)))  # scrollbar uses one column
+        doc=Document(text)
+        cursor=doc.translate_row_col_to_index(min(old.cursor_position_row,doc.line_count-1),old.cursor_position_col)
+        wave.buffer.set_document(Document(text,cursor),bypass_readonly=True)
+        app.invalidate()
+    def resize(app):
+        if not status['busy'] and app.output.get_size().columns!=status['last_width']: refresh()
     def dispatch(line):
         if status['busy']: return
         status['busy']=True; put(log,'> '+line,True); app.invalidate()
@@ -186,7 +242,7 @@ def tui(console):
         if status['busy']: return True
         dispatch(buf.text); return False
     entry.buffer.accept_handler=accept
-    for key,line in [('f2','scroll left'),('f3','scroll right'),('f4','zoom in'),('f5','zoom out'),('f7','tail'),('f8','help')]:
+    for key,line in [('f2','scroll left'),('f3','scroll right'),('f4','zoom in'),('f5','zoom out'),('f7','tail'),('f8','help'),('f9','colors toggle')]:
         def bind(key,line):
             @bindings.add(key)
             def handler(event): dispatch(line)
@@ -201,7 +257,7 @@ def tui(console):
     def quit_app(event):
         if not status['busy']: event.app.exit()
     layout=Layout(HSplit([Window(FormattedTextControl(header),height=1),wave,Window(height=1,char='─'),log,entry]),focused_element=entry)
-    app=Application(layout=layout,key_bindings=bindings,full_screen=True,mouse_support=True)
+    app=Application(layout=layout,key_bindings=bindings,full_screen=True,mouse_support=True,before_render=resize)
     app.run(pre_run=refresh)
 
 def _pairs(items):
@@ -220,13 +276,24 @@ def main(argv=None):
     for q in [load,sub.add_parser('restore')]:
         if q is not load: q.add_argument('file'); q.add_argument('--allow-divergence',action='store_true')
         q.add_argument('--tui',action='store_true'); q.add_argument('--script',type=Path); q.add_argument('--timeout',type=float,default=120)
-    view=sub.add_parser('view'); view.add_argument('file'); view.add_argument('--start',type=int,default=0); view.add_argument('--zoom',type=int,default=1); view.add_argument('--signals',nargs='+'); view.add_argument('--columns',type=int,default=64)
+    view=sub.add_parser('view'); view.add_argument('file'); view.add_argument('--start',type=int); view.add_argument('--zoom',type=int); view.add_argument('--magnify',type=int); view.add_argument('--signals',nargs='+'); view.add_argument('--columns',type=int); view.add_argument('--height',type=int); view.add_argument('--format'); view.add_argument('--colors',choices=['on','off'])
     export=sub.add_parser('export'); export.add_argument('file'); export.add_argument('output'); export.add_argument('--start',type=int,default=0); export.add_argument('--end',type=int); export.add_argument('--signals',nargs='+')
     a=p.parse_args(argv)
     try:
         if a.action in ('view','export'):
-            trace,tick_ps,_=Session.read_trace(a.file)
-            if a.action=='view': print(Viewport(a.start,max(1,a.zoom),max(1,a.columns),follow=False).render(trace,a.signals,tick_ps))
+            trace,tick_ps,view_state=Session.read_trace(a.file)
+            if a.action=='view':
+                options={k:v for k,v in view_state.get('viewport',{}).items() if k in Viewport.__dataclass_fields__}
+                options.update({k:v for k,v in {'start':a.start,'ticks_per_column':a.zoom,'columns_per_tick':a.magnify,'columns':a.columns,'row_height':a.height,'bus_format':a.format}.items() if v is not None})
+                if a.start is not None: options['follow']=False
+                if a.zoom is not None and a.magnify is None: options['columns_per_tick']=1
+                if a.magnify is not None and a.zoom is None: options['ticks_per_column']=1
+                if a.colors is not None: options['colors']=a.colors=='on'
+                v=Viewport(**options)
+                names=a.signals if a.signals is not None else view_state.get('watched')
+                names=list(trace.signals) if names is None else names
+                if a.columns is None: v.fit_width(trace,names,shutil.get_terminal_size((100,30)).columns)
+                print_wave(v.render_lines(trace,names,tick_ps))
             else: trace.export(a.output,tick_ps=tick_ps,start=a.start,end=a.end,names=a.signals)
             return 0
         if a.action=='load':

@@ -1,4 +1,4 @@
-# RTL Lab 0.1.0
+# RTL Lab 0.1.1
 
 A Python-first interactive HDL laboratory: **one library, a command shell, and a terminal waveform workbench.** No custom HDL interpreter, generated DPI wrappers, C++ bindings, or line editor.
 
@@ -97,6 +97,14 @@ scroll left 4
 scroll right
 zoom out
 zoom in
+height 3
+height clk 5
+height clk default
+format hex
+format count signed
+format count default
+colors off
+colors on
 tail
 select 10 40
 export counter-slice.csv
@@ -104,7 +112,38 @@ export counter-slice.json 10 40 clk count
 export counter-slice.vcd 10 40 clk count
 ```
 
-TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, Ctrl-W focus panes, Ctrl-Q quit. The waveform uses `_`/`‾` for low/high, `│` for transitions (including transitions within zoomed-out columns), `x`/`z` for unknown/high impedance, `=` for stable buses, and `·` for missing samples. The numeric label at the right is the most recent recorded value. Zoom and watch changes are UI-only and do not touch simulation state. Use `get` for current values and the CSV/JSON exports for exact sampled bus values.
+TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 toggle colors, Ctrl-W focus panes, Ctrl-Q quit.
+
+### Waveform display settings (0.1.1)
+
+- `height N` changes the default row height (1–8 text lines). `height SIGNAL N` overrides an individual signal; `height SIGNAL default` clears that override. Height 1 retains the compact waveform; larger heights give scalar high/low levels distinct vertical positions. Buses use a value line plus a top rail at height 2 and both top and bottom rails at height 3 or greater.
+- `format bin|hex|dec|signed|oct` sets the default bus format. `format SIGNAL FORMAT` overrides one signal; `format SIGNAL default` clears its override. `dec` is unsigned, `signed` is two's-complement decimal using the signal width. Binary is the default. Non-binary logic values such as `10XZ` remain raw rather than being converted to incorrect numbers.
+- `colors on|off|toggle` (or F9) switches the display between colored and unstyled terminal text. Single-bit high/1/H is green, low/0/L red, high-Z blue, and unknown yellow. Multi-bit and integer waveform labels and current values are white, including raw mixed-state vectors. Actual shades depend on the terminal palette. Transitions hidden within a zoomed-out scalar column use a neutral color.
+- The right-hand `CURRENT` column always displays the latest recorded value, even while viewing earlier history. Historical bus values are printed inside stable intervals whenever the full formatted value fits. Taller rows show an ellipsis for intervals too narrow to label. `zoom in` can now expand individual ticks to 2, 4, 8, ... 256 columns/tick; zooming out reverses the scale. This does not resample or modify the trace. Use a shorter number format for wide vectors when necessary.
+- A horizontal divider separates the legend and headings from the waveforms. The read-only waveform buffer contains plain text, with colors applied through prompt-toolkit's lexer. Standard text copying does not include escape sequences. The viewport adapts to terminal width changes, and very wide values remain accessible by horizontal scrolling.
+
+Display settings, signal overrides and the watch list are stored by the `save` command and restored from `.rtlrun` archives. Earlier archives use defaults for new fields. Global changes do not erase per-signal overrides. All settings are view-only; they never change the RTL, stimulus journal, or exported raw values.
+
+Example Python use:
+
+```python
+from rtl_lab import Viewport
+
+v = Viewport(row_height=3, bus_format='hex', colors=True)
+v.set_height(5, 'clk')
+v.set_format('signed', 'count')
+print(v.render(sim.trace))  # plain text, backwards-compatible API
+# v.render_lines(sim.trace) returns styled (style, text) fragments.
+```
+
+Offline viewing uses saved preferences, with optional global overrides:
+
+```sh
+rtl-lab view counter.rtlrun --height 3 --format hex --magnify 4 --colors on
+rtl-lab view counter.rtlrun --start 0 --zoom 2 --colors off
+```
+
+The waveform uses `_`/`‾` for compact low/high, `│` for transitions (including transitions within zoomed-out columns), `x`/`z` for unknown/high impedance, `=` for stable compact buses, and `·` for missing samples. Use `get` or CSV/JSON exports for exact sampled bus values. Redirected CLI output remains plain text.
 
 A selected slice includes the value at its start and all sampled transitions up to and including its end. CSV retains original ticks and time in ps; JSON records the origin tick and rebased samples; VCD rebases the selected interval to 0 ps and preserves hierarchy where possible. VCD supports four logic states only, so VHDL nine-state values are mapped to four states for VCD; CSV/JSON preserve the original strings. The interactive trace samples settled values at every tick, not every simulator delta cycle. Sub-tick changes can be lost from the interactive trace.
 
@@ -233,7 +272,7 @@ python -m pytest -q
 python -m pytest -q tests/test_native.py
 ```
 
-Core tests cover replay, whole/partial rollback, branching, save/restore with staged writes and active oscillators, rebuild transactionality, integrity checks, unknown-state export, and view selection. Native smoke tests require Cocotb and the selected simulator. On the authoring host, 10 core tests passed and the three native smoke cases were skipped because no HDL executables or Cocotb were installed. The TUI was syntax/import checked, not manually exercised in a real interactive terminal.
+Core tests cover replay, whole/partial rollback, branching, save/restore with staged writes and active oscillators, rebuild transactionality, integrity checks, unknown-state export, and view selection. Native smoke tests require Cocotb and the selected simulator. On the authoring host, 16 tests passed (10 controller tests and 6 display tests), and the three native smoke cases were skipped because no HDL executables or Cocotb were installed. A separate pseudo-terminal smoke test of the full-screen TUI with the deterministic test backend also passed, exercising bracketed paste, height, per-signal formatting, zoom and color toggling. Native simulation and macOS-specific terminal behavior are not validated on this host.
 
 The deliberately conservative initial implementation samples every signal every tick. This is appropriate for educational designs but not optimized for large designs or millisecond runs at picosecond precision. Undo currently restarts and recompiles rather than using simulator-specific native checkpoints. Native backends, parser coverage, TUI focus behavior, and raw trace output must be exercised on the target host before calling this production ready.
 

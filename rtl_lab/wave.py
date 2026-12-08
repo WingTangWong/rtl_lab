@@ -94,6 +94,77 @@ class Trace:
         else: raise ValueError('export extension must be .csv, .json or .vcd')
         return path
 
+# ANSI palette names understood by prompt_toolkit; the trace itself stays unstyled.
+HIGH = 'fg:ansigreen'
+LOW = 'fg:ansired'
+HIGH_Z = 'fg:ansiblue'
+UNKNOWN = 'fg:ansiyellow'
+BUS = 'fg:ansiwhite'
+FORMATS = ('bin', 'hex', 'dec', 'signed', 'oct')
+
+
+def normalize_format(fmt):
+    fmt = str(fmt).lower()
+    fmt = {'binary':'bin', 'bits':'bin', 'raw':'bin', 'hexadecimal':'hex',
+           'decimal':'dec', 'unsigned':'dec', 'octal':'oct'}.get(fmt, fmt)
+    if fmt not in FORMATS:
+        raise ValueError('Format must be bin, hex, dec, signed or oct')
+    return fmt
+
+
+def scalar(meta):
+    return meta.get('kind') == 'logic' and meta.get('width') == 1
+
+
+def format_value(value, meta, fmt='bin'):
+    """Presentation only. Never coerce an unknown/high-Z vector to a number."""
+    if value is None:
+        return 'hidden'
+    raw = str(value)
+    if scalar(meta):
+        return raw
+    fmt = normalize_format(fmt)
+    width = meta.get('width')
+    if not isinstance(width, int) or width < 1:
+        return raw
+    if meta.get('kind') == 'logic':
+        if not raw or any(c not in '01' for c in raw):
+            return raw
+        if fmt == 'bin':
+            return raw
+        n = int(raw, 2)
+    elif meta.get('kind') == 'integer':
+        try:
+            n = int(raw) % (1 << width)
+        except ValueError:
+            return raw
+    else:
+        return raw
+    if fmt == 'bin': return format(n, f'0{width}b')
+    if fmt == 'hex': return '0x' + format(n, f'0{(width+3)//4}X')
+    if fmt == 'oct': return '0o' + format(n, f'0{(width+2)//3}o')
+    if fmt == 'signed' and n & (1 << (width-1)): n -= 1 << width
+    return str(n)
+
+
+def logic_style(value):
+    return {'1':HIGH, 'H':HIGH, '0':LOW, 'L':LOW, 'Z':HIGH_Z}.get(
+        str(value).upper(), UNKNOWN if value is not None else '')
+
+
+def plain_text(lines):
+    return '\n'.join(''.join(text for _, text in line) for line in lines)
+
+
+def formatted_text(lines):
+    """Flatten styled rows for prompt_toolkit printing outside the full-screen UI."""
+    out = []
+    for i, line in enumerate(lines):
+        if i: out.append(('', '\n'))
+        out.extend(line)
+    return out
+
+
 @dataclass
 class Viewport:
     start: int = 0
@@ -101,36 +172,151 @@ class Viewport:
     columns: int = 64
     speed: int = 1
     follow: bool = True
+    row_height: int = 1
+    colors: bool = True
+    bus_format: str = 'bin'
+    heights: dict = field(default_factory=dict)
+    formats: dict = field(default_factory=dict)
+    columns_per_tick: int = 1
+
+    def __post_init__(self):
+        self.row_height = self._height(self.row_height)
+        self.bus_format = normalize_format(self.bus_format)
+        self.heights = {str(n):self._height(h) for n,h in self.heights.items()}
+        self.formats = {str(n):normalize_format(f) for n,f in self.formats.items()}
+        if self.ticks_per_column < 1 or self.columns_per_tick < 1 or self.columns < 1:
+            raise ValueError('Viewport scale and columns must be positive')
+        if self.ticks_per_column > 1 and self.columns_per_tick > 1:
+            raise ValueError('Use either ticks per column or columns per tick')
+
+    @staticmethod
+    def _height(h):
+        h = int(h)
+        if not 1 <= h <= 8: raise ValueError('Row height must be 1 through 8')
+        return h
+
+    def set_height(self, height, name=None):
+        if name is not None and height == 'default': self.heights.pop(name, None)
+        elif name is None: self.row_height = self._height(height)
+        else: self.heights[name] = self._height(height)
+
+    def set_format(self, fmt, name=None):
+        if name is not None and fmt == 'default': self.formats.pop(name, None)
+        elif name is None: self.bus_format = normalize_format(fmt)
+        else: self.formats[name] = normalize_format(fmt)
+
+    @property
+    def span(self):
+        return ((self.columns+self.columns_per_tick-1)//self.columns_per_tick)*self.ticks_per_column
 
     def clamp(self, end):
-        self.start = max(0,min(self.start,max(0,end-self.columns*self.ticks_per_column+1)))
+        self.start = max(0,min(self.start,max(0,end-self.span+1)))
     def tail(self, end):
-        self.start=max(0,end-self.columns*self.ticks_per_column+1); self.follow=True
+        self.start=max(0,end-self.span+1); self.follow=True
     def scroll(self, direction, end):
         self.follow=False; self.start += direction*self.speed*self.ticks_per_column; self.clamp(end)
     def zoom(self, factor, end):
-        center=self.start+self.columns*self.ticks_per_column//2
-        self.ticks_per_column=max(1,self.ticks_per_column*2 if factor>0 else self.ticks_per_column//2)
+        center=self.start+self.span//2
+        if factor > 0:
+            if self.columns_per_tick > 1: self.columns_per_tick=max(1,self.columns_per_tick//2)
+            else: self.ticks_per_column*=2
+        else:
+            if self.ticks_per_column > 1: self.ticks_per_column=max(1,self.ticks_per_column//2)
+            else: self.columns_per_tick=min(256,self.columns_per_tick*2)
         if self.follow: self.tail(end)
-        else: self.start=center-self.columns*self.ticks_per_column//2; self.clamp(end)
-    def render(self, trace, names=None, tick_ps=1000):
+        else: self.start=center-self.span//2; self.clamp(end)
+
+    def display_value(self, trace, name, tick):
+        return format_value(trace.value(name,tick), trace.signals[name], self.formats.get(name,self.bus_format))
+
+    def fit_width(self, trace, names, width):
+        # Keep the full latest value on the right; narrow terminals may scroll.
+        right = max([len('CURRENT'), *[len(self.display_value(trace,n,trace.end)) for n in names if n in trace.signals]])
+        self.columns = max(8, width-24-1-2-right)
+
+    def _cells(self, trace, name):
+        seq = trace.changes.get(name, [])
+        for c in range(self.columns):
+            a = self.start+(c//self.columns_per_tick)*self.ticks_per_column
+            if a > trace.end:
+                yield None, False, False, False
+                continue
+            b = min(trace.end,a+self.ticks_per_column-1)
+            v = trace.value(name,a)
+            i = bisect_right(seq,a,key=lambda x:x[0]); j = bisect_right(seq,b,key=lambda x:x[0])
+            # Expanded ticks have an edge only at their first character.
+            edge = c%self.columns_per_tick == 0 and a>0 and trace.value(name,a-1)!=v
+            mixed = i<j  # One or more transitions hidden inside a zoomed-out column.
+            yield v, edge or mixed, mixed, True
+
+    def render_lines(self, trace, names=None, tick_ps=1000):
+        """Rows of (style, text) fragments, usable by prompt_toolkit or plain CLI."""
         if self.follow: self.tail(trace.end)
         self.clamp(trace.end)
-        names=list(trace.signals) if names is None else names
-        out=[f'ticks {self.start}..{min(trace.end,self.start+self.columns*self.ticks_per_column-1)} / {trace.end} | {tick_ps} ps/tick | {self.ticks_per_column} ticks/column | scroll {self.speed}x',
-             'Legend: _ low  ‾ high  x unknown  z high-Z  │ transition  = stable bus  · no sample']
+        names = list(trace.signals) if names is None else list(names)
+        names = [n for n in names if n in trace.signals]
+        scale = (f'{self.columns_per_tick} columns/tick' if self.columns_per_tick > 1
+                 else f'{self.ticks_per_column} ticks/column')
+        out = [[('', f'ticks {self.start}..{min(trace.end,self.start+self.span-1)} / {trace.end} | {tick_ps} ps/tick | {scale} | scroll {self.speed}x | height {self.row_height} | {self.bus_format} | colors {"on" if self.colors else "off"}')],
+               [('', 'Legend: '),(LOW,'_ low'),('', '  '),(HIGH,'‾ high'),('', '  '),
+                (UNKNOWN,'x unknown'),('', '  '),(HIGH_Z,'z high-Z'),('', '  │ edge  '),
+                (BUS,'= bus/value'),('', '  · no sample')],
+               [('', f'{"SIGNAL":24} {"WAVEFORM"[:self.columns]:{self.columns}}  CURRENT')]]
+        right = max([7,*[len(self.display_value(trace,n,trace.end)) for n in names]])
+        out.append([('', '─'*(24+1+self.columns+2+right))])
         for n in names:
-            if n not in trace.signals: continue
-            m=trace.signals[n]; seq=trace.changes.get(n,[]); chars=[]
-            for c in range(self.columns):
-                a=self.start+c*self.ticks_per_column; b=min(trace.end,a+self.ticks_per_column-1)
-                if a>trace.end: chars.append(' '); continue
-                v=trace.value(n,a); i=bisect_right(seq,a,key=lambda x:x[0]); j=bisect_right(seq,b,key=lambda x:x[0]); edge=i<j or (a>0 and trace.value(n,a-1)!=v)
-                if v is None: ch='·'
-                elif edge: ch='│'
-                elif m.get('width')==1 and m.get('kind')=='logic': ch={'0':'_','1':'‾','Z':'z','L':'_','H':'‾'}.get(str(v).upper(),'x')
-                else: ch='='
-                chars.append(ch)
-            v=trace.value(n,trace.end)
-            out.append(f'{n[:24]:24} {"".join(chars)}  {v if v is not None else "hidden"}')
-        return '\n'.join(out)
+            m=trace.signals[n]; height=self.heights.get(n,self.row_height); middle=height//2
+            cells=list(self._cells(trace,n)); is_scalar=scalar(m)
+            # Each grid cell has exactly one terminal-width character.
+            grid=[[('', ' ') for _ in cells] for _ in range(height)]
+            for c,(v,edge,mixed,present) in enumerate(cells):
+                if not present: continue
+                style = logic_style(v) if is_scalar else BUS
+                if mixed: style = '' if is_scalar else BUS
+                if edge:
+                    for r in range(height): grid[r][c]=(style,'│')
+                elif v is None: grid[middle][c]=('','·')
+                elif is_scalar:
+                    state=str(v).upper()
+                    if state in ('0','L'): r,ch=height-1,('_' if height==1 else '─')
+                    elif state in ('1','H'): r,ch=0,('‾' if height==1 else '─')
+                    elif state=='Z': r,ch=middle,'z'
+                    else: r,ch=middle,'x'
+                    grid[r][c]=(style,ch)
+                else:
+                    if height==1: grid[0][c]=(BUS,'=')
+                    else:
+                        grid[0][c]=(BUS,'─')
+                        if height>2: grid[-1][c]=(BUS,'─')
+            if not is_scalar:
+                # Label each contiguous, unambiguous stable segment. Never put a
+                # value across a transition or print a misleading truncated number.
+                label_row=height//2
+                c=0
+                while c<len(cells):
+                    v,edge,mixed,present=cells[c]
+                    if not present or v is None or edge:
+                        c+=1; continue
+                    j=c+1
+                    while j<len(cells) and cells[j]==(v,False,False,True): j+=1
+                    label=format_value(v,m,self.formats.get(n,self.bus_format))
+                    if len(label)<=j-c:
+                        at=c+(j-c-len(label))//2
+                        for k,ch in enumerate(label): grid[label_row][at+k]=(BUS,ch)
+                    elif height>1:
+                        grid[label_row][c]=(BUS,'…')
+                    c=j
+            current=trace.value(n,trace.end)
+            value=self.display_value(trace,n,trace.end)
+            style=logic_style(current) if is_scalar else (BUS if current is not None else '')
+            label=n if len(n)<=24 else n[:23]+'…'
+            for r,row in enumerate(grid):
+                out.append([('',f'{label if r==middle else "":24} '),*row,
+                            ('','  '),(style,value if r==middle else '')])
+        if not self.colors:
+            out=[[('',text) for _,text in line] for line in out]
+        return out
+
+    def render(self, trace, names=None, tick_ps=1000):
+        """Backwards-compatible plain text API; use render_lines for colors."""
+        return plain_text(self.render_lines(trace,names,tick_ps))
