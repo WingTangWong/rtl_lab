@@ -5,6 +5,7 @@ import socket
 import cocotb
 from cocotb.handle import LogicObject, LogicArrayObject, IntegerObject, HierarchyObject, HierarchyArrayObject
 from cocotb.triggers import Timer, ReadOnly
+from .backend import VHDL_BACKENDS
 from .triggers import matching_edges
 
 @cocotb.test()
@@ -35,7 +36,7 @@ async def resident(dut):
     walk(dut)
     for n,m in spec['metadata'].items():
         # VHDL basic identifiers are case insensitive.
-        actual=next((k for k in handles if k.lower()==n.lower()),n) if spec['backend']=='ghdl' else n
+        actual=next((k for k in handles if k.lower()==n.lower()),n) if spec['backend'] in VHDL_BACKENDS else n
         if actual in signals:
             signals[actual].update({k:v for k,v in m.items() if k!='width'})
         else: signals[actual]={'kind':'logic','visible':False,'width':None,**m}

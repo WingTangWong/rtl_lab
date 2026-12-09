@@ -173,3 +173,21 @@ def test_trigger_on_settled_edges_and_new_run(session):
     c.execute('trigger remove clk')
     assert 'Tick 6' in c.execute('trigger history clk')
     assert 'Removed' in c.execute('trigger status clk')
+
+
+
+@pytest.mark.parametrize(('installed', 'explicit', 'expected'), [
+    ({'ghdl', 'nvc'}, None, 'ghdl'),
+    ({'nvc'}, None, 'nvc'),
+    ({'ghdl', 'nvc'}, 'nvc', 'nvc'),
+    ({'nvc'}, 'ghdl', 'ghdl'),
+])
+def test_vhdl_backend_selection(monkeypatch, tmp_path, installed, explicit, expected):
+    def which(name, *, path=None):
+        assert path == '/simulators'
+        return f'/simulators/{name}' if name in installed else None
+
+    monkeypatch.setattr('rtl_lab.session.shutil.which', which)
+    project, _ = Project.from_files(tmp_path / 'counter.vhdl', backend=explicit,
+                                    environment={'PATH': '/simulators'})
+    assert project.backend == expected

@@ -186,7 +186,7 @@ class Viewport:
     heights: dict = field(default_factory=dict)
     formats: dict = field(default_factory=dict)
     columns_per_tick: int = 1
-    ruler: bool = False
+    ruler: bool = True
     major_grid: int | str = 'auto'
     minor_grid: int | str = 'auto'
 
@@ -253,9 +253,13 @@ class Viewport:
     def display_value(self, trace, name, tick):
         return format_value(trace.value(name,tick), trace.signals[name], self.formats.get(name,self.bus_format))
 
+    def _current_width(self, trace, names):
+        return max([len('CURRENT'), *[len(self.display_value(trace,n,trace.end))
+                                      for n in names if n in trace.signals]])
+
     def fit_width(self, trace, names, width):
         # Keep the full latest value on the right; narrow terminals may scroll.
-        right = max([len('CURRENT'), *[len(self.display_value(trace,n,trace.end)) for n in names if n in trace.signals]])
+        right = self._current_width(trace, names)
         self.columns = max(8, width-24-1-2-right)
 
     def _cells(self, trace, name):
@@ -314,23 +318,24 @@ class Viewport:
         self.clamp(trace.end)
         names = list(trace.signals) if names is None else list(names)
         names = [n for n in names if n in trace.signals]
+        right = self._current_width(trace, names)
         scale = (f'{self.columns_per_tick} columns/tick' if self.columns_per_tick > 1
                  else f'{self.ticks_per_column} ticks/column')
         out = [[('', f'ticks {self.start}..{min(trace.end,self.start+self.span-1)} / {trace.end} | {tick_ps} ps/tick | {scale} | scroll {self.speed}x | height {self.row_height} | {self.bus_format} | colors {"on" if self.colors else "off"}')],
                [('', 'Legend: '),(LOW,'_ low'),('', '  '),(HIGH,'‾ high'),('', '  '),
                 (UNKNOWN,'x unknown'),('', '  '),(HIGH_Z,'z high-Z'),('', '  │ edge  '),
                 (BUS,'= bus/value'),('', '  · no sample')],
-               [('', f'{"SIGNAL":24} {"WAVEFORM"[:self.columns]:{self.columns}}  CURRENT')]]
+               [('', f'{"SIGNAL":24} {"WAVEFORM"[:self.columns]:{self.columns}}  {"CURRENT":>{right}}')]]
         if trace.trigger_names:
             out[1].extend([('', '  '), (UNKNOWN, '^ trigger')])
         backgrounds = [''] * self.columns
         if self.ruler:
             ruler, backgrounds = self._ruler_lines(trace.end)
             out.extend(ruler)
-        right = max([7,*[len(self.display_value(trace,n,trace.end)) for n in names]])
         out.append([('', '─'*(24+1+self.columns+2+right))])
         if row_signals is not None:
             row_signals[:] = [None] * len(out)
+        bus_labels = {}
         for n in names:
             m=trace.signals[n]; height=self.heights.get(n,self.row_height); middle=height//2
             cells=list(self._cells(trace,n)); is_scalar=scalar(m)
@@ -358,7 +363,7 @@ class Viewport:
             if not is_scalar:
                 # Label each contiguous, unambiguous stable segment. Never put a
                 # value across a transition or print a misleading truncated number.
-                label_row=height//2
+                changes = trace.changes.get(n, [])
                 c=0
                 while c<len(cells):
                     v,edge,mixed,present=cells[c]
@@ -368,10 +373,13 @@ class Viewport:
                     while j<len(cells) and cells[j]==(v,False,False,True): j+=1
                     label=format_value(v,m,self.formats.get(n,self.bus_format))
                     if len(label)<=j-c:
-                        at=c+(j-c-len(label))//2
-                        for k,ch in enumerate(label): grid[label_row][at+k]=(BUS,ch)
+                        # Use the actual transition tick even when panning clips
+                        # the left side or zoom combines several ticks in a column.
+                        change = bisect_right(changes, self._column_tick(c), key=lambda item: item[0]) - 1
+                        boundary = changes[change][0]
+                        bus_labels.setdefault(boundary, []).append((len(out) + middle, c, j, label))
                     elif height>1:
-                        grid[label_row][c]=(BUS,'…')
+                        grid[middle][c]=(BUS,'…')
                     c=j
             current=trace.value(n,trace.end)
             value=self.display_value(trace,n,trace.end)
@@ -383,8 +391,21 @@ class Viewport:
                 if self.ruler:
                     row = [(' '.join(filter(None, (style, bg))), char)
                            for (style, char), bg in zip(row, backgrounds)]
+                padding = right - len(value) if r == middle else 0
                 out.append([('',f'{label if r==middle else "":24} '),*row,
-                            ('','  '),(style,value if r==middle else '')])
+                            ('',' ' * (2 + padding)),(style,value if r==middle else '')])
+        for labels in bus_labels.values():
+            # Keep the widest label centered and align the others to its last
+            # character when that placement fits their own stable intervals.
+            _, start, stop, widest = max(labels, key=lambda item: (len(item[3]), -item[2]))
+            edge = start + (stop - start + len(widest)) // 2
+            for row, start, stop, label in labels:
+                at = edge - len(label)
+                if at < start or edge > stop:
+                    at = start + (stop - start - len(label)) // 2
+                for column, char in enumerate(label, at):
+                    style = f'{BUS} {backgrounds[column]}'.rstrip()
+                    out[row][1 + column] = (style, char)
         event_ticks = {name: [] for name in trace.trigger_names}
         for event in trace.events:
             event_ticks[event['name']].append(event['tick'])

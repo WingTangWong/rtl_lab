@@ -1,8 +1,14 @@
-# RTL Lab 0.1.2
+# RTL Lab 0.1.3
 
 A Python-first interactive HDL laboratory: **one library, a command shell, and a terminal waveform workbench.** No custom HDL interpreter, generated DPI wrappers, C++ bindings, or line editor.
 
 **Status:** Early-stage workbench for learning RTL and debugging small designs. Try Icarus first on macOS.
+
+## What's new in 0.1.3
+
+- **Tick ruler on by default.** New views show the ruler and grid. Press F10 or enter `ruler off` to hide them. Saved ruler settings still apply when opening a run bundle.
+- **Right-aligned waveform values.** The CURRENT column aligns values of different widths. Inside the waveform, values that change on the same tick align with the widest label when they fit.
+- **NVC support for VHDL.** VHDL loads prefer GHDL when available and fall back to NVC. Use `--backend nvc` to select it explicitly. NVC supports automatic port direction discovery and native FST export.
 
 ## What's new in 0.1.2
 
@@ -14,7 +20,7 @@ A Python-first interactive HDL laboratory: **one library, a command shell, and a
 ## 1. Install on macOS
 
 ```sh
-brew install icarus-verilog verilator ghdl
+brew install icarus-verilog verilator nvc
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[sv,test]'
@@ -28,11 +34,12 @@ Only the chosen simulator needs to be installed. Verilator also requires its nat
 rtl-lab load examples/counter.sv --tui
 ```
 
-By default `.sv` and `.v` use Icarus, `.vhd`/`.vhdl` use GHDL, and the top module/entity defaults to the first source's filename stem. Select another engine explicitly:
+By default, `.sv` and `.v` use Icarus. VHDL files (`.vhd` and `.vhdl`) use GHDL if it is on `PATH`, then fall back to NVC. The top module or entity defaults to the first source's filename stem. Use `--backend` to select an engine explicitly.
 
 ```sh
 rtl-lab load examples/counter.sv --backend verilator --top counter --tui
-rtl-lab load examples/counter.vhd --backend ghdl --top counter --tui
+rtl-lab load examples/counter.vhd --tui
+rtl-lab load examples/counter.vhd --backend nvc --top counter --tui
 ```
 
 If static port discovery fails, unknown directions are intentionally not writable. Supply explicit port metadata to continue the initial experiment:
@@ -126,9 +133,9 @@ TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 t
 - `height N` changes the default row height (1–8 text lines). `height SIGNAL N` overrides an individual signal; `height SIGNAL default` clears that override. Height 1 retains the compact waveform; larger heights give scalar high/low levels distinct vertical positions. Buses use a value line plus a top rail at height 2 and both top and bottom rails at height 3 or greater.
 - `format bin|hex|dec|signed|oct` sets the default bus format. `format SIGNAL FORMAT` overrides one signal; `format SIGNAL default` clears its override. `dec` is unsigned, `signed` is two's-complement decimal using the signal width. Binary is the default. Non-binary logic values such as `10XZ` remain raw rather than being converted to incorrect numbers.
 - `colors on|off|toggle` (or F9) switches the display between colored and unstyled terminal text. Single-bit high/1/H is green, low/0/L red, high-Z blue, and unknown yellow. Multi-bit and integer waveform labels and current values are white, including raw mixed-state vectors. Actual shades depend on the terminal palette. Transitions hidden within a zoomed-out scalar column use a neutral color.
-- F10 (or `ruler toggle`) shows or hides the tick ruler. Its labels adapt to zoom and panning. The major and minor grid lines shade the waveform columns that contain their ticks, including when several ticks share a column. At higher magnification the grid marks the first column of each matching tick.
+- The tick ruler is on by default. F10 (or `ruler toggle`) shows or hides it. Its labels adapt to zoom and panning. The major and minor grid lines shade the waveform columns that contain their ticks, including when several ticks share a column. At higher magnification the grid marks the first column of each matching tick.
 - Use `grid major 20` or `grid minor 5` to set an interval in ticks. Each interval is anchored at tick zero. Both default to `auto`, which adapts to the scale. Use `grid major off` or `grid minor off` to hide either set of markers. The tick ruler remains visible with both grids off. F9 removes the background colors while keeping the ruler readable.
-- The right-hand `CURRENT` column always displays the latest recorded value, even while viewing earlier history. Historical bus values are printed inside stable intervals whenever the full formatted value fits. Taller rows show an ellipsis for intervals too narrow to label. `zoom in` can now expand individual ticks to 2, 4, 8, ... 256 columns/tick; zooming out reverses the scale. This does not resample or modify the trace. Use a shorter number format for wide vectors when necessary.
+- The right-hand `CURRENT` column right-aligns the latest recorded values, even while viewing earlier history. Historical bus values that start at the same tick align with the right edge of the widest label when they fit at that position. Other values are centered in their stable intervals. Taller rows show an ellipsis for intervals too narrow to label. `zoom in` can now expand individual ticks to 2, 4, 8, ... 256 columns/tick; zooming out reverses the scale. This does not resample or modify the trace. Use a shorter number format for wide vectors when necessary.
 - A horizontal divider separates the legend and headings from the waveforms. The read-only waveform buffer contains plain text, with colors applied through prompt-toolkit's lexer. Standard text copying does not include escape sequences. The viewport adapts to terminal width changes, and very wide values remain accessible by horizontal scrolling.
 
 In the TUI, use Ctrl-W or Shift-Tab to focus the waveform pane. Move the cursor to any line of a signal's row and press Enter. Use Up/Down to choose an action, Enter to confirm, or Esc to close the menu. All signals offer a current-value readout. Writable signals also offer a staged value, raw bits for logic signals, periodic drive, and cancellation of a periodic drive or staged write. For periodic drive, enter a half-period in ticks and optionally both low and high values.
@@ -161,7 +168,7 @@ A selected slice includes the value at its start and all sampled transitions up 
 For a full native waveform, replay the active journal prefix in a separate tracing-enabled worker, finalize it, and copy out the simulator's own file:
 
 ```text
-native full.fst       # Icarus
+native full.fst       # Icarus or NVC
 native full.vcd       # Verilator
 native full.ghw       # GHDL
 ```
@@ -270,7 +277,7 @@ rtl_lab/
 ├── backend.py     # isolated runner process, socket protocol, full diagnostics
 ├── launch.py      # standard Cocotb runner, simulator flags, source metadata
 ├── worker.py      # resident Cocotb coroutine, handles, drives, timing
-├── metadata.py    # PySlang and GHDL static port discovery
+├── metadata.py    # static port discovery via PySlang, GHDL, or NVC
 ├── wave.py        # sparse trace, viewport, CSV/JSON/VCD slice exports
 └── cli.py         # standard prompt-toolkit REPL and TUI
 ```
@@ -288,10 +295,10 @@ Architecture:
             |
        resident Cocotb test (simulator handles)
             |
-       Icarus | Verilator | GHDL
+       Icarus | Verilator | GHDL | NVC
 ```
 
-The simulator compiles the HDL and performs every hardware operation. PySlang and GHDL metadata annotate live handles and known missing declarations. There is no separate HDL lexer, simulator, VCD parser, unsafe FFI or custom command editor here. Runtime probes are observation filters on already exposed handles; changing the watch list does not restart the engine. Internal HDL variables/arrays/generate constructs can be unavailable due to optimization or simulator limitations. The initial implementation enumerates scalar logic, packed logic arrays, and integer handles; it is not a complete introspection or force/release engine. VHDL static metadata is currently top-level ports only. SV static metadata includes ordinary instance, variable and net declarations when the parser resolves them; not every declaration is represented.
+The simulator compiles the HDL and performs every hardware operation. Metadata from PySlang, GHDL, or NVC annotates live handles and known missing declarations. There is no separate HDL lexer, simulator, VCD parser, unsafe FFI or custom command editor here. Runtime probes are observation filters on already exposed handles; changing the watch list does not restart the engine. Internal HDL variables/arrays/generate constructs can be unavailable due to optimization or simulator limitations. The initial implementation enumerates scalar logic, packed logic arrays, and integer handles; it is not a complete introspection or force/release engine. VHDL static metadata is currently top-level ports only. SV static metadata includes ordinary instance, variable and net declarations when the parser resolves them; not every declaration is represented.
 
 ## 8. Test and validation status
 
@@ -300,8 +307,8 @@ python -m pytest -q
 python -m pytest -q tests/test_native.py
 ```
 
-Core tests cover replay, rollback, branching, bundle restore, waveform display, and trigger state. The 0.1.2 suite passed 22 tests on macOS, including native counter tests with Icarus and Verilator. The GHDL case was skipped because GHDL was unavailable. A live Icarus TUI smoke test exercised the signal menu, ruler and grid, and trigger popup, clearing, and resume.
+Core tests cover replay, rollback, branching, bundle restore, waveform display, and trigger state. The 0.1.3 suite passed 29 tests on macOS, including native counter tests with Icarus, Verilator, and NVC. The GHDL case was skipped because GHDL was unavailable. A live Icarus TUI smoke test exercised the signal menu, ruler and grid, and trigger popup, clearing, and resume.
 
 The deliberately conservative initial implementation samples every signal every tick. This is appropriate for educational designs but not optimized for large designs or millisecond runs at picosecond precision. Undo currently restarts and recompiles rather than using simulator-specific native checkpoints. Native backends, parser coverage, TUI focus behavior, and raw trace output must be exercised on the target host before calling this production ready.
 
-References: [Cocotb 2.0.1 runner](https://docs.cocotb.org/en/v2.0.1/runner.html), [Cocotb handle API](https://docs.cocotb.org/en/v2.0.1/library_reference.html), [Slang](https://sv-lang.com/user-manual.html), [GHDL command reference](https://ghdl.github.io/ghdl/using/CommandReference.html), [prompt-toolkit](https://python-prompt-toolkit.readthedocs.io/).
+References: [Cocotb 2.0.1 runner](https://docs.cocotb.org/en/v2.0.1/runner.html), [Cocotb handle API](https://docs.cocotb.org/en/v2.0.1/library_reference.html), [Slang](https://sv-lang.com/user-manual.html), [GHDL command reference](https://ghdl.github.io/ghdl/using/CommandReference.html), [NVC](https://www.nickg.me.uk/nvc/), [prompt-toolkit](https://python-prompt-toolkit.readthedocs.io/).

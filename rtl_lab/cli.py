@@ -6,6 +6,7 @@ import shutil
 import sys
 from pathlib import Path
 from dataclasses import asdict
+from .backend import SIMULATOR_EXECUTABLES
 from .session import Session
 from .triggers import is_trigger_signal
 from .wave import Viewport, plain_text, formatted_text
@@ -494,7 +495,7 @@ def _pairs(items):
 def main(argv=None):
     p=argparse.ArgumentParser(description='Interactive replayable RTL simulation')
     sub=p.add_subparsers(dest='action',required=True)
-    load=sub.add_parser('load'); load.add_argument('sources',nargs='+'); load.add_argument('--top'); load.add_argument('--backend',choices=['icarus','verilator','ghdl']); load.add_argument('--root'); load.add_argument('--tick-ps',type=int,default=1000); load.add_argument('--seed',type=int,default=1)
+    load=sub.add_parser('load'); load.add_argument('sources',nargs='+'); load.add_argument('--top'); load.add_argument('--backend',choices=SIMULATOR_EXECUTABLES); load.add_argument('--root'); load.add_argument('--tick-ps',type=int,default=1000); load.add_argument('--seed',type=int,default=1)
     load.add_argument('-I','--include',action='append',default=[]); load.add_argument('--asset',action='append',default=[]); load.add_argument('-D','--define',action='append',default=[]); load.add_argument('--parameter',action='append',default=[]); load.add_argument('--direction',action='append',default=[]); load.add_argument('--env',action='append',default=[]); load.add_argument('--build-arg',action='append',default=[]); load.add_argument('--test-arg',action='append',default=[]); load.add_argument('--plusarg',action='append',default=[])
     for q in [load,sub.add_parser('restore')]:
         if q is not load: q.add_argument('file'); q.add_argument('--allow-divergence',action='store_true')

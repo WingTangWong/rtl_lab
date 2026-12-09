@@ -11,6 +11,10 @@ import tempfile
 import time
 from pathlib import Path
 
+SIMULATOR_EXECUTABLES = {'icarus': 'iverilog', 'verilator': 'verilator', 'ghdl': 'ghdl', 'nvc': 'nvc'}
+VHDL_BACKENDS = ('ghdl', 'nvc')
+
+
 class BackendError(RuntimeError): pass
 
 class NativeBackend:
@@ -66,7 +70,7 @@ class NativeBackend:
             raise BackendError(f'{e}\n{self.logs()}') from e
     def export_native(self, path, backend, top):
         """Finalize a disposable replay process before copying the simulator trace."""
-        expected={'icarus':f'{top}.fst','verilator':'dump.vcd','ghdl':f'{top}.ghw'}[backend]
+        expected={'icarus':f'{top}.fst','verilator':'dump.vcd','ghdl':f'{top}.ghw','nvc':f'{top}.fst'}[backend]
         path=Path(path)
         if path.suffix.lower()!=Path(expected).suffix: raise ValueError(f'{backend} native trace must use {Path(expected).suffix}')
         self.request({'op':'close'})

@@ -14,6 +14,29 @@ def _vhdl(sources, top, cwd, build_args):
                     result[p.get('identifier')]={'direction':{'in':'input','out':'output','inout':'inout','buffer':'output'}.get(mode,'unknown'),'declared':True}
     return result
 
+def _nvc(top, cwd, build_args, library):
+    # Read the analyzed entity from NVC's compiler dump. It emits one
+    # normalized declaration per port, including explicit direction modes.
+    cmd = ['nvc', f'--work={library}', *build_args, '--dump', top]
+    dump = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True, timeout=90)
+    modes = {'in': 'input', 'out': 'output', 'inout': 'inout', 'buffer': 'output'}
+    ports = {}
+    in_ports = False
+    for line in dump.stdout.splitlines():
+        line = line.strip()
+        if line.startswith('port ('):
+            in_ports = True
+            line = line.removeprefix('port (').strip()
+        if in_ports and line.startswith('signal '):
+            name, separator, declaration = line.removeprefix('signal ').partition(' : ')
+            if separator:
+                mode = declaration.split(maxsplit=1)[0].lower()
+                ports[name] = {'direction': modes.get(mode, 'unknown'), 'declared': True}
+        if in_ports and (line.endswith(' );') or line == ');'):
+            break
+    return ports
+
+
 def _sv(sources, top, includes, defines):
     import pyslang
     # Use Slang's driver so includes and preprocessor definitions are honored.
@@ -44,9 +67,14 @@ def _sv(sources, top, includes, defines):
     if not result: raise RuntimeError('Slang returned no declarations for requested top')
     return result
 
-def discover(spec, sources, includes, cwd):
+def discover(spec, sources, includes, cwd, *, library='top'):
     try:
-        meta=_vhdl(sources,spec['top'],cwd,spec['build_args']) if spec['backend']=='ghdl' else _sv(sources,spec['top'],includes,spec['defines'])
+        if spec['backend'] == 'ghdl':
+            meta = _vhdl(sources, spec['top'], cwd, spec['build_args'])
+        elif spec['backend'] == 'nvc':
+            meta = _nvc(spec['top'], cwd, spec['build_args'], library)
+        else:
+            meta = _sv(sources, spec['top'], includes, spec['defines'])
         warning='' if meta else 'Static metadata returned no ports.'
     except Exception as e:
         meta={}; warning=f'Static metadata unavailable: {e}. Unknown directions require an explicit override.'

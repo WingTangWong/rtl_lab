@@ -5,12 +5,13 @@ import importlib.metadata
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
-from .backend import NativeBackend, BackendError
+from .backend import NativeBackend, BackendError, SIMULATOR_EXECUTABLES, VHDL_BACKENDS
 from .wave import Trace
 from .triggers import is_trigger_signal, matching_edges
 
@@ -50,11 +51,12 @@ class Project:
         self.sources=[_rel(p) for p in self.sources]; self.assets=[_rel(p) for p in self.assets]
         self.includes=[_rel(p) if str(p)!='.' else '.' for p in self.includes]
         if not self.sources or not self.top: raise ValueError('Sources and top are required')
-        if self.backend not in ('icarus','verilator','ghdl'): raise ValueError('Unsupported backend')
+        if self.backend not in SIMULATOR_EXECUTABLES: raise ValueError('Unsupported backend')
         _count(self.tick_ps,'tick_ps'); _count(self.seed,'seed',True)
         if set(self.directions.values())-DIRECTIONS: raise ValueError('Invalid direction override')
         if any(k.startswith(('RTL_LAB_','COCOTB_')) or k in ('GUI','WAVES','PYTHONPATH') for k in self.environment): raise ValueError('Reserved worker environment variable')
-        if self.backend=='ghdl' and (self.includes or self.defines): raise ValueError('GHDL does not accept SV includes/defines')
+        if self.backend in VHDL_BACKENDS and (self.includes or self.defines):
+            raise ValueError(f'{self.backend.upper()} does not accept SV includes/defines')
         if not all(isinstance(k,str) and isinstance(v,str) for k,v in self.environment.items()): raise ValueError('Environment must contain strings')
 
     @classmethod
@@ -62,7 +64,11 @@ class Project:
         paths=[Path(source)] if isinstance(source,(str,Path)) else [Path(p) for p in source]
         root=Path(root).resolve() if root else paths[0].resolve().parent
         rels=[p.resolve().relative_to(root).as_posix() for p in paths]
-        if backend is None: backend='ghdl' if paths[0].suffix.lower() in ('.vhd','.vhdl') else 'icarus'
+        if backend is None:
+            backend = 'icarus'
+            if paths[0].suffix.lower() in ('.vhd', '.vhdl'):
+                search_path = (kwargs.get('environment') or {}).get('PATH')
+                backend = next((name for name in VHDL_BACKENDS if shutil.which(name, path=search_path)), 'ghdl')
         return cls(rels,top or paths[0].stem,backend,**kwargs),root
 
     def snapshot(self, root):
@@ -80,7 +86,7 @@ class Project:
                 if p.is_file() and p.suffix.lower() in ('.v','.vh','.sv','.svh','.inc'):
                     add(p.relative_to(root).as_posix())
         # Common same-directory include headers without accidentally compiling them.
-        if self.backend!='ghdl':
+        if self.backend not in VHDL_BACKENDS:
             for source in self.sources:
                 for p in sorted((root/source).parent.iterdir()):
                     if p.is_file() and p.suffix.lower() in ('.vh','.svh','.inc'):
@@ -100,7 +106,7 @@ def provenance(project):
     for name in ('cocotb','pyslang','prompt-toolkit'):
         try: result['tools'][name]=importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError: pass
-    exe={'icarus':'iverilog','verilator':'verilator','ghdl':'ghdl'}[project.backend]
+    exe=SIMULATOR_EXECUTABLES[project.backend]
     for name,args in [(exe,['-V'] if exe=='iverilog' else ['--version'])]+([('vvp',['-V'])] if exe=='iverilog' else []):
         try:
             p=subprocess.run([name,*args],capture_output=True,text=True,timeout=5,env={**os.environ,**project.environment}); result['tools'][name]=(p.stdout+'\n'+p.stderr).strip()

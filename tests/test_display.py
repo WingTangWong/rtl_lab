@@ -22,7 +22,7 @@ def text(line): return ''.join(s for _,s in line)
 
 
 def test_scalar_colors_and_height():
-    v=Viewport(columns=25,row_height=3,follow=False)
+    v=Viewport(columns=25,row_height=3,follow=False,ruler=False)
     lines=v.render_lines(trace())
     assert text(lines[3]).startswith('─')
     top,mid,bot=lines[4:7]
@@ -39,7 +39,7 @@ def test_scalar_colors_and_height():
 
 
 def test_bus_labels_and_formats():
-    t=trace(); v=Viewport(columns=25,row_height=3,bus_format='hex',follow=False)
+    t=trace(); v=Viewport(columns=25,row_height=3,bus_format='hex',follow=False,ruler=False)
     lines=v.render_lines(t,['bus'])
     assert '0x1' in text(lines[5]) and '0xF' in text(lines[5])
     assert '10XZ' in text(lines[5])
@@ -77,7 +77,7 @@ def test_dense_bus_zoom_and_ambiguous_buckets():
     assert '00000001' in v.render(t)
     assert '00000010' in v.render(t)
     # Zoom out far enough to collapse distinct values into each character.
-    v=Viewport(columns=8,ticks_per_column=4,row_height=3,follow=False)
+    v=Viewport(columns=8,ticks_per_column=4,row_height=3,follow=False,ruler=False)
     r=v.render_lines(t)
     assert text(r[5])[25:27]=='││'
     assert text(r[5])[27:33]==' '*6
@@ -87,7 +87,7 @@ def test_dense_bus_zoom_and_ambiguous_buckets():
 
 
 def test_lexer_keeps_plain_buffer_and_changes_styles():
-    t=trace(); v=Viewport(columns=25,follow=False); lexer=WaveLexer()
+    t=trace(); v=Viewport(columns=25,follow=False,ruler=False); lexer=WaveLexer()
     content=lexer.update(v.render_lines(t)); doc=Document(content)
     original=lexer.invalidation_hash()
     assert (LOW,'_') in lexer.lex_document(doc)(4)
@@ -151,7 +151,9 @@ def test_ruler_grid_tracks_waveform_columns():
 
 def test_ruler_settings_round_trip(session, tmp_path, capsys):
     c = Console(session)
+    assert c.v.ruler and any(row.startswith('TICK ') for row in c.render().splitlines())
     c.execute('ruler toggle')
+    assert not c.v.ruler
     c.execute('grid major off')
     c.execute('grid minor 4')
     with pytest.raises(ValueError):
@@ -161,6 +163,49 @@ def test_ruler_settings_round_trip(session, tmp_path, capsys):
     c.execute(f'save {path}')
     _, _, settings = session.read_trace(path)
     restored = Viewport(**settings['viewport'])
-    assert restored.ruler and restored.major_grid == 0 and restored.minor_grid == 4
+    assert not restored.ruler and restored.major_grid == 0 and restored.minor_grid == 4
+    assert main(['view', str(path)]) == 0
+    assert 'TICK' not in capsys.readouterr().out
+    c.execute('ruler toggle')
+    c.execute(f'save {path}')
     assert main(['view', str(path)]) == 0
     assert 'TICK' in capsys.readouterr().out
+
+
+def test_current_values_align_at_the_right_edge():
+    t = Trace({
+        'overflow': {'kind': 'logic', 'width': 1},
+        'count': {'kind': 'logic', 'width': 4},
+        'wide': {'kind': 'logic', 'width': 12},
+    })
+    t.append(0, {'overflow': '1', 'count': '0010', 'wide': '000000000101'})
+    v = Viewport(columns=20, row_height=3, ruler=False)
+    rows = v.render_lines(t)
+    values = [text(rows[i]) for i in (5, 8, 11)]
+    assert [row[47:] for row in values] == ['           1', '        0010', '000000000101']
+    assert all(len(row) == len(text(rows[2])) for row in values)
+    assert rows[5][-1] == (HIGH, '1')
+
+    v.set_format('hex', 'wide')
+    rows = v.render_lines(t)
+    assert [text(rows[i])[47:] for i in (5, 8, 11)] == ['      1', '   0010', '  0x005']
+
+
+def test_waveform_bus_labels_align_at_shared_transitions():
+    t = Trace({
+        'short': {'kind': 'logic', 'width': 4},
+        'long': {'kind': 'logic', 'width': 5},
+        'offset': {'kind': 'logic', 'width': 4},
+    })
+    t.append(0, {'short': '1000', 'long': '11000', 'offset': '1100'})
+    t.append(7, {'offset': '0011'})
+    t.append(9, {'short': '0001', 'long': '10001'})
+    t.append(19, {})
+    v = Viewport(columns=20, follow=False, ruler=True, major_grid=4, minor_grid=0)
+    v.set_height(3, 'long')
+    rows = v.render_lines(t)
+    short, long, offset = [text(rows[row])[25:45] for row in (6, 8, 10)]
+    assert short.index('1000') == long.index('11000') + 1
+    assert short.index('0001') == long.index('10001') + 1
+    assert offset.index('0011') == 12  # Starts at a different tick and stays centered.
+    assert rows[6][5] == (BUS + ' bg:#344053', '0')  # The ruler background survives.
