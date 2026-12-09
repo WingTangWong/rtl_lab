@@ -1,8 +1,15 @@
-# RTL Lab 0.1.1
+# RTL Lab 0.1.2
 
 A Python-first interactive HDL laboratory: **one library, a command shell, and a terminal waveform workbench.** No custom HDL interpreter, generated DPI wrappers, C++ bindings, or line editor.
 
-**Status:** initial implementation. The pure Python core has been exercised with a deterministic test double; real simulator integration tests are included but were not run in the authoring environment. Try Icarus first on macOS. Do not mistake the test double for a production backend.
+**Status:** Early-stage workbench for learning RTL and debugging small designs. Try Icarus first on macOS.
+
+## What's new in 0.1.2
+
+- **Signal actions in the TUI.** Press Enter on a waveform signal row to inspect its current value. For writable signals, the menu also lets you stage a value, enter raw bits for logic signals, start periodic drive, or cancel a drive or pending write.
+- **Time ruler and grid.** F10 toggles a tick ruler that follows panning and zoom. Major and minor markers can be configured or hidden independently. Ruler settings are saved in run bundles.
+- **Replayable edge triggers.** Rising and falling edges on single-bit signals can add `^` marks to named event rows or pause a run at the matching tick. The TUI popup reports the hit, and the event menu lets you inspect, clear, or resume it. Clearing the triggered status preserves the marks and event history. Trigger state and events are reconstructed during replay and restore.
+- **SystemVerilog example.** Added [`counter0.sv`](examples/counter0.sv), a counter that updates on each rising clock edge when enabled.
 
 ## 1. Install on macOS
 
@@ -112,9 +119,9 @@ export counter-slice.json 10 40 clk count
 export counter-slice.vcd 10 40 clk count
 ```
 
-TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 toggle colors, Ctrl-W focus panes, Ctrl-Q quit.
+TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 toggle colors, F10 toggle ruler, Ctrl-W focus panes, Ctrl-Q quit.
 
-### Waveform display settings (0.1.1)
+### Waveform display settings
 
 - `height N` changes the default row height (1–8 text lines). `height SIGNAL N` overrides an individual signal; `height SIGNAL default` clears that override. Height 1 retains the compact waveform; larger heights give scalar high/low levels distinct vertical positions. Buses use a value line plus a top rail at height 2 and both top and bottom rails at height 3 or greater.
 - `format bin|hex|dec|signed|oct` sets the default bus format. `format SIGNAL FORMAT` overrides one signal; `format SIGNAL default` clears its override. `dec` is unsigned, `signed` is two's-complement decimal using the signal width. Binary is the default. Non-binary logic values such as `10XZ` remain raw rather than being converted to incorrect numbers.
@@ -159,7 +166,7 @@ native full.vcd       # Verilator
 native full.ghw       # GHDL
 ```
 
-Native output and exposure depend on simulator capabilities. The native export is not a native checkpoint or the source of the interactive trace. Native trace generation is covered by optional integration tests, not validated in this environment.
+Native output and exposure depend on simulator capabilities. The native export is not a native checkpoint or the source of the interactive trace. The native integration tests cover waveform export.
 
 ### Edge triggers
 
@@ -293,7 +300,7 @@ python -m pytest -q
 python -m pytest -q tests/test_native.py
 ```
 
-Core tests cover replay, whole/partial rollback, branching, save/restore with staged writes and active oscillators, rebuild transactionality, integrity checks, unknown-state export, and view selection. Native smoke tests require Cocotb and the selected simulator. On the authoring host, 16 tests passed (10 controller tests and 6 display tests), and the three native smoke cases were skipped because no HDL executables or Cocotb were installed. A separate pseudo-terminal smoke test of the full-screen TUI with the deterministic test backend also passed, exercising bracketed paste, height, per-signal formatting, zoom and color toggling. Native simulation and macOS-specific terminal behavior are not validated on this host.
+Core tests cover replay, rollback, branching, bundle restore, waveform display, and trigger state. The 0.1.2 suite passed 22 tests on macOS, including native counter tests with Icarus and Verilator. The GHDL case was skipped because GHDL was unavailable. A live Icarus TUI smoke test exercised the signal menu, ruler and grid, and trigger popup, clearing, and resume.
 
 The deliberately conservative initial implementation samples every signal every tick. This is appropriate for educational designs but not optimized for large designs or millisecond runs at picosecond precision. Undo currently restarts and recompiles rather than using simulator-specific native checkpoints. Native backends, parser coverage, TUI focus behavior, and raw trace output must be exercised on the target host before calling this production ready.
 
