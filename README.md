@@ -119,8 +119,12 @@ TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 t
 - `height N` changes the default row height (1–8 text lines). `height SIGNAL N` overrides an individual signal; `height SIGNAL default` clears that override. Height 1 retains the compact waveform; larger heights give scalar high/low levels distinct vertical positions. Buses use a value line plus a top rail at height 2 and both top and bottom rails at height 3 or greater.
 - `format bin|hex|dec|signed|oct` sets the default bus format. `format SIGNAL FORMAT` overrides one signal; `format SIGNAL default` clears its override. `dec` is unsigned, `signed` is two's-complement decimal using the signal width. Binary is the default. Non-binary logic values such as `10XZ` remain raw rather than being converted to incorrect numbers.
 - `colors on|off|toggle` (or F9) switches the display between colored and unstyled terminal text. Single-bit high/1/H is green, low/0/L red, high-Z blue, and unknown yellow. Multi-bit and integer waveform labels and current values are white, including raw mixed-state vectors. Actual shades depend on the terminal palette. Transitions hidden within a zoomed-out scalar column use a neutral color.
+- F10 (or `ruler toggle`) shows or hides the tick ruler. Its labels adapt to zoom and panning. The major and minor grid lines shade the waveform columns that contain their ticks, including when several ticks share a column. At higher magnification the grid marks the first column of each matching tick.
+- Use `grid major 20` or `grid minor 5` to set an interval in ticks. Each interval is anchored at tick zero. Both default to `auto`, which adapts to the scale. Use `grid major off` or `grid minor off` to hide either set of markers. The tick ruler remains visible with both grids off. F9 removes the background colors while keeping the ruler readable.
 - The right-hand `CURRENT` column always displays the latest recorded value, even while viewing earlier history. Historical bus values are printed inside stable intervals whenever the full formatted value fits. Taller rows show an ellipsis for intervals too narrow to label. `zoom in` can now expand individual ticks to 2, 4, 8, ... 256 columns/tick; zooming out reverses the scale. This does not resample or modify the trace. Use a shorter number format for wide vectors when necessary.
 - A horizontal divider separates the legend and headings from the waveforms. The read-only waveform buffer contains plain text, with colors applied through prompt-toolkit's lexer. Standard text copying does not include escape sequences. The viewport adapts to terminal width changes, and very wide values remain accessible by horizontal scrolling.
+
+In the TUI, use Ctrl-W or Shift-Tab to focus the waveform pane. Move the cursor to any line of a signal's row and press Enter. Use Up/Down to choose an action, Enter to confirm, or Esc to close the menu. All signals offer a current-value readout. Writable signals also offer a staged value, raw bits for logic signals, periodic drive, and cancellation of a periodic drive or staged write. For periodic drive, enter a half-period in ticks and optionally both low and high values.
 
 Display settings, signal overrides and the watch list are stored by the `save` command and restored from `.rtlrun` archives. Earlier archives use defaults for new fields. Global changes do not erase per-signal overrides. All settings are view-only; they never change the RTL, stimulus journal, or exported raw values.
 
@@ -156,6 +160,23 @@ native full.ghw       # GHDL
 ```
 
 Native output and exposure depend on simulator capabilities. The native export is not a native checkpoint or the source of the interactive trace. Native trace generation is covered by optional integration tests, not validated in this environment.
+
+### Edge triggers
+
+In the TUI, open a single-bit signal's Enter menu and choose **Add or update edge trigger**. Enter an edge, an action, and an optional name for the event row. The signal name is the default.
+
+```text
+trigger add clk both log clock_edges
+trigger add en rise pause enable_break
+trigger status
+trigger history clock_edges
+```
+
+- `rise` matches a sampled low-to-high transition. `fall` matches high-to-low. `both` matches either. Unknown and high-impedance states do not count as either level.
+- Each hit places a `^` on the named event row at the matching tick. These rows are separate from HDL signals. `pause` also stops the run on that tick and opens a TUI popup. Enter or Esc dismisses the popup.
+- Press Enter on an event row to see its status, read its event history, clear it, or continue a paused run. `trigger clear NAME` clears the status and keeps the marks. `continue` runs the remaining ticks and can pause again.
+- A fresh `run N` clears triggered statuses and replaces the previous run's remaining ticks. Clearing a status keeps the prior events. `trigger remove NAME` disarms the trigger and preserves its recorded events.
+- Trigger setup and clearing are journaled. Seeking, replaying, and restoring a bundle reconstruct the events and pause state at the active cursor. Trigger events are also included in JSON trace exports.
 
 ## 5. Portable run bundles
 

@@ -5,6 +5,7 @@ import socket
 import cocotb
 from cocotb.handle import LogicObject, LogicArrayObject, IntegerObject, HierarchyObject, HierarchyArrayObject
 from cocotb.triggers import Timer, ReadOnly
+from .triggers import matching_edges
 
 @cocotb.test()
 async def resident(dut):
@@ -70,7 +71,7 @@ async def resident(dut):
                         pending[n]=cmd['low']
                     send({'ok':True,'time':tick}); continue
                 if op!='run': raise ValueError(f'unknown worker operation {op}')
-                changes=[]
+                changes=[]; break_on=cmd.get('break_on', {})
                 for _ in range(cmd['ticks']):
                     # Leave read-only phase; apply writes at the next tick, then sample
                     # once all HDL delta cycles for that time slot have settled.
@@ -84,7 +85,9 @@ async def resident(dut):
                     await ReadOnly()
                     values=snapshot(); diff={n:v for n,v in values.items() if current.get(n)!=v}
                     if diff: changes.append([tick,diff])
+                    stop = break_on and next(matching_edges(break_on, current, diff), None)
                     current=values
+                    if stop: break
                 send({'ok':True,'time':tick,'changes':changes,'values':current})
             except Exception as e:
                 send({'ok':False,'error':str(e),'time':tick})

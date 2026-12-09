@@ -118,3 +118,49 @@ def test_display_commands_save_and_offline_view(session,tmp_path,capsys):
     assert 'count' in out and 'next_count' not in out
     assert main(['view',str(tmp_path/'display.rtlrun'),'--start','0','--zoom','2','--colors','on'])==0
     assert '2 ticks/column' in capsys.readouterr().out
+
+
+def test_ruler_grid_tracks_waveform_columns():
+    t = trace()
+    v = Viewport(start=3, columns=8, ticks_per_column=2, follow=False,
+                 ruler=True, major_grid=8, minor_grid=4, row_height=3)
+    signals = []
+    rows = v.render_lines(t, ['clk', 'bus'], row_signals=signals)
+    assert signals == [None] * 6 + ['clk'] * 3 + ['bus'] * 3
+    for row in rows[6:]:
+        # Columns cover 3–4, 5–6, 7–8, and so on. Tick 8 is also a
+        # minor boundary, but the major marker takes precedence.
+        assert ['bg:' in style for style, _ in row[1:6]] == [True, False, True, False, True]
+        assert row[1][0] != row[3][0]
+    assert rows[6][3][1] == '│'
+    assert 'bg:' in rows[6][5][0] and HIGH in rows[6][5][0]
+
+    v.major_grid = 0
+    minor_only = v.render_lines(t, ['clk'])[6]
+    assert minor_only[1][0] in minor_only[3][0]
+    v.major_grid, v.minor_grid = 8, 0
+    assert 'bg:' not in v.render_lines(t, ['clk'])[6][1][0]
+    v.major_grid = 0
+    assert all('bg:' not in style for row in v.render_lines(t, ['clk']) for style, _ in row)
+    assert text(v.render_lines(t, ['clk'])[3]).startswith('TICK')
+
+    v.start, v.ticks_per_column, v.columns_per_tick, v.major_grid = 7, 1, 3, 8
+    magnified = v.render_lines(t, ['clk'])[6]
+    assert ['bg:' in style for style, _ in magnified[1:9]] == [False] * 3 + [True] + [False] * 4
+
+
+def test_ruler_settings_round_trip(session, tmp_path, capsys):
+    c = Console(session)
+    c.execute('ruler toggle')
+    c.execute('grid major off')
+    c.execute('grid minor 4')
+    with pytest.raises(ValueError):
+        c.execute('grid minor -1')
+    assert not session.journal
+    path = tmp_path / 'ruler.rtlrun'
+    c.execute(f'save {path}')
+    _, _, settings = session.read_trace(path)
+    restored = Viewport(**settings['viewport'])
+    assert restored.ruler and restored.major_grid == 0 and restored.minor_grid == 4
+    assert main(['view', str(path)]) == 0
+    assert 'TICK' in capsys.readouterr().out

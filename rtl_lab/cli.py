@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from dataclasses import asdict
 from .session import Session
+from .triggers import is_trigger_signal
 from .wave import Viewport, plain_text, formatted_text
 from prompt_toolkit.lexers import Lexer
 
@@ -18,6 +19,12 @@ HELP='''Simulation (time is in ticks; set stages a write until the next tick):
   run TICKS | step [TICKS]         advance simulation
   periodic NAME HALF [LOW HIGH]   drive low on next tick; toggle every HALF ticks
   stop NAME                       cancel periodic driver and pending write
+  trigger add SIGNAL rise|fall|both log|pause [NAME]
+  trigger status [NAME]           show trigger rules and which have fired
+  trigger history [NAME]          show recorded trigger events
+  trigger clear NAME              clear triggered status and keep waveform marks
+  trigger remove NAME             disable a trigger and keep its waveform marks
+  continue                        finish the remaining ticks of a paused run
   history                         recorded state-changing commands and cursor
   undo [N] | redo [N]              move by whole commands (restart + replay)
   seek INDEX [OFFSET]              move to command boundary or inside a run
@@ -38,15 +45,18 @@ Waveform view (no impact on simulated state):
   format bin|hex|dec|signed|oct     default multi-bit value display format
   format NAME FORMAT|default      override/reset format for a single signal
   colors on|off|toggle             toggle waveform colors
+  ruler on|off|toggle              show or hide the tick ruler and grid
+  grid major|minor AUTO|OFF|TICKS   set a grid interval independently
   tail                             follow latest time
   select START END                mark inclusive time slice (ticks)
   export FILE.csv|json|vcd [START END [NAME ...]]
                                   default: selected interval and watched signals
   help | quit
-TUI keys: F2/F3 scroll, F4/F5 zoom, F6 cycle speed, F7 follow, F8 help, F9 colors.
+TUI keys: F2/F3 scroll, F4/F5 zoom, F6 cycle speed, F7 follow, F8 help, F9 colors, F10 ruler.
+Focus a waveform signal row and press Enter for signal actions.
 '''
 
-COMMANDS = 'signals set bits get run step periodic stop history undo redo seek goto back replay rebuild save logs native view watch speed scroll zoom height format colors tail select export help quit'.split()
+COMMANDS = 'signals set bits get run step periodic stop trigger continue history undo redo seek goto back replay rebuild save logs native view watch speed scroll zoom height format colors ruler grid tail select export help quit'.split()
 
 class WaveLexer(Lexer):
     """Decorate a normal read-only prompt_toolkit buffer without inserting ANSI codes."""
@@ -77,35 +87,39 @@ class Console:
         self.v=Viewport(**{k:v for k,v in session.view.get('viewport',{}).items() if k in Viewport.__dataclass_fields__})
         self.watched=session.view.get('watched')
         self.selection=session.view.get('selection')
+        self.last_pause = ''
     def persist_view(self):
         self.s.view={'viewport':asdict(self.v),'watched':self.watched,'selection':self.selection}
     def names(self):
         if self.watched is not None: return [n for n in self.watched if n in self.s.signals]
         return [n for n,m in self.s.signals.items() if m.get('visible')]
-    def render_lines(self,width=None):
+    def render_lines(self,width=None,*,row_signals=None):
         width=width or shutil.get_terminal_size((100,30)).columns
         names=self.names()
         self.v.fit_width(self.s.trace,names,width)
-        return self.v.render_lines(self.s.trace,names,self.s.project.tick_ps)
+        return self.v.render_lines(self.s.trace,names,self.s.project.tick_ps,row_signals=row_signals)
     def render(self,width=None):
         return plain_text(self.render_lines(width))
     def _n(self,args,i,default=None): return int(args[i]) if len(args)>i else default
     def execute_many(self,text):
+        self.last_pause = ''
         results=[]
         for line in text.splitlines():
             if not line.strip() or line.lstrip().startswith('#'): continue
             result=self.execute(line)
             if result: results.append(result)
+            if self.last_pause: break
         return '\n'.join(results)
     def execute(self,line):
+        self.last_pause = ''
         a=shlex.split(line)
         if not a: return ''
         cmd=a.pop(0).lower(); s=self.s
         s.audit.append({'op':'user_command','text':line})
-        counts={k:(0,0) for k in ('signals','history','replay','logs','view','tail','help','quit','exit')}
-        counts.update({k:(1,1) for k in ('get','stop','goto','save','native','speed','zoom','colors','color')})
+        counts={k:(0,0) for k in ('signals','history','replay','logs','view','tail','help','quit','exit','continue')}
+        counts.update({k:(1,1) for k in ('get','stop','goto','save','native','speed','zoom','colors','color','ruler')})
         counts.update({k:(0,1) for k in ('run','step','undo','redo','back','rebuild')})
-        counts.update({k:(2,2) for k in ('set','bits','select')})
+        counts.update({k:(2,2) for k in ('set','bits','select','grid')})
         counts.update({'height':(1,2),'format':(1,2),'seek':(1,2),'scroll':(1,2),'watch':(1,10**9),'export':(1,10**9),'periodic':(2,4),'set-periodic':(2,4)})
         if cmd in counts and not counts[cmd][0]<=len(a)<=counts[cmd][1]: raise ValueError(f'Wrong number of arguments for {cmd}; enter help')
         if cmd in ('periodic','set-periodic') and len(a)==3: raise ValueError('Specify both low and high values, or neither')
@@ -117,7 +131,18 @@ class Console:
         if cmd=='get': return f'{a[0]} = {s.get(a[0])}'
         if cmd=='set': s.set(a[0],a[1]); return f'{a[0]} staged for tick {s.time+1}'
         if cmd=='bits': s.set_bits(a[0],a[1]); return f'{a[0]} staged for tick {s.time+1}'
-        if cmd in ('run','step'): s.run(self._n(a,0,1)); return self.render()
+        if cmd in ('run', 'step', 'continue'):
+            result = s.continue_run() if cmd == 'continue' else s.run(self._n(a,0,1))
+            paused = result.get('paused', [])
+            if paused:
+                names = ', '.join(f"{event['name']} ({event['edge']})" for event in paused)
+                self.last_pause = f"Paused at tick {s.time}: {names}. {result['remaining']} ticks remaining."
+                return self.last_pause
+            if result.get('events'):
+                return f"Reached tick {s.time}. Recorded {len(result['events'])} trigger events."
+            return self.render()
+        if cmd == 'trigger':
+            return self.trigger_command(a)
         if cmd in ('periodic','set-periodic'): s.periodic(a[0],int(a[1]),*(a[2:] or [0,1])); return f'{a[0]} periodic driver scheduled'
         if cmd=='stop': s.stop(a[0]); return 'Stopped'
         if cmd=='history': return '\n'.join([f'Cursor: {s.cursor} at tick {s.time}',*[f'{i:4} {json.dumps(c)}' for i,c in enumerate(s.journal)]])
@@ -158,10 +183,17 @@ class Console:
             if cmd=='height': self.v.set_height(a[-1].lower(),name)
             else: self.v.set_format(a[-1].lower(),name)
             return self.render()
-        if cmd in ('colors','color'):
+        if cmd in ('colors','color','ruler'):
             mode=a[0].lower()
-            if mode not in ('on','off','toggle'): raise ValueError('colors on, off or toggle')
-            self.v.colors=not self.v.colors if mode=='toggle' else mode=='on'
+            option = 'ruler' if cmd == 'ruler' else 'colors'
+            if mode not in ('on','off','toggle'): raise ValueError(f'{option} on, off or toggle')
+            setattr(self.v, option, not getattr(self.v, option) if mode == 'toggle' else mode == 'on')
+            return self.render()
+        if cmd == 'grid':
+            kind, interval = (arg.lower() for arg in a)
+            if kind not in ('major', 'minor'):
+                raise ValueError('Use grid major|minor auto|off|TICKS')
+            setattr(self.v, f'{kind}_grid', self.v.grid_interval(interval))
             return self.render()
         if cmd=='tail': self.v.tail(s.time); return self.render()
         if cmd=='select':
@@ -172,6 +204,45 @@ class Console:
             start,end=(map(int,a[1:3]) if len(a)>=3 else (self.selection or [0,s.time]))
             return f'Exported {s.export(a[0],start=start,end=end,names=a[3:] or self.names())}'
         raise ValueError(f'Unknown command: {cmd}; enter help')
+
+    def trigger_status(self, name):
+        state = self.s.triggers
+        event = state.active.get(name)
+        if event:
+            return f"Triggered at tick {event['tick']}"
+        return 'Armed' if name in state.rules else 'Removed'
+
+    def trigger_command(self, args):
+        s = self.s
+        action = args[0] if args else 'status'
+        values = args[1:]
+        if action == 'add' and len(values) in (3, 4):
+            s.add_trigger(*values)
+            return f"Armed trigger {values[-1] if len(values) == 4 else values[0]}"
+        if action == 'clear' and len(values) == 1:
+            s.clear_trigger(values[0])
+            return f'Cleared trigger {values[0]}'
+        if action == 'remove' and len(values) == 1:
+            s.remove_trigger(values[0])
+            return f'Removed trigger {values[0]}'
+        if action in ('status', 'history') and len(values) <= 1:
+            names = values or s.trace.trigger_names
+            if values and values[0] not in s.trace.trigger_names:
+                raise KeyError(values[0])
+            if action == 'history':
+                return '\n'.join(f"Tick {e['tick']}: {e['name']} ({e['signal']} {e['edge']}, {e['action']})"
+                                 for e in s.trace.events if e['name'] in names) or 'No trigger events'
+            lines = []
+            for name in names:
+                rule = s.triggers.rules.get(name)
+                config = f" ({rule['signal']} {rule['edge']}, {rule['action']})" if rule else ''
+                lines.append(f'{name}{config}: {self.trigger_status(name)}')
+            if s.triggers.remaining:
+                lines.append(f'{s.triggers.remaining} ticks remaining. Enter continue to resume.')
+            return '\n'.join(lines) or 'No triggers configured'
+        raise ValueError('Use trigger add SIGNAL rise|fall|both log|pause [NAME], '
+                         'trigger status|history [NAME], or trigger clear|remove NAME')
+
 
 def repl(console):
     from prompt_toolkit import PromptSession
@@ -192,40 +263,181 @@ def repl(console):
 def tui(console):
     """Use prompt_toolkit's real editable buffer, history, paste and scrolling."""
     from prompt_toolkit.application import Application
-    from prompt_toolkit.layout import Layout, HSplit, Window
+    from prompt_toolkit.layout import ConditionalContainer, Float, FloatContainer, Layout, HSplit, Window
     from prompt_toolkit.layout.controls import FormattedTextControl
-    from prompt_toolkit.widgets import TextArea
+    from prompt_toolkit.widgets import Frame, TextArea
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.history import InMemoryHistory
     from prompt_toolkit.completion import WordCompleter
     from prompt_toolkit.document import Document
     from prompt_toolkit.lexers import DynamicLexer
+    from prompt_toolkit.filters import Condition, has_focus
     import threading
     wave_lexer=WaveLexer()
     wave=TextArea(text='',read_only=True,scrollbar=True,wrap_lines=False,lexer=DynamicLexer(lambda: wave_lexer))
     log=TextArea(text='Type help for commands.\n',height=10,read_only=True,scrollbar=True,wrap_lines=True)
     entry=TextArea(height=1,prompt='rtl> ',multiline=False,history=InMemoryHistory(),completer=WordCompleter(COMMANDS+list(console.s.signals)))
     status={'busy':False,'last_width':0}
+    row_signals = []
+    menu_name = None
+    menu_index = 0
+    menu_options = []
+    action_command = None
+    action_form = TextArea(height=1, multiline=False, dont_extend_height=True)
     bindings=KeyBindings()
+
+    def menu_text():
+        lines = []
+        for i, (label, _, _) in enumerate(menu_options):
+            if i:
+                lines.append(('', '\n'))
+            lines.append(('reverse' if i == menu_index else '', f' {label} '))
+        return lines
+
+    menu_control = FormattedTextControl(menu_text, focusable=True)
+    menu_window = Window(menu_control, dont_extend_height=True)
+    action_hint = Window(FormattedTextControl(lambda: action_command[2] if action_command else ''), height=1)
+    choosing = Condition(lambda: menu_name is not None and action_command is None)
+    editing = Condition(lambda: action_command is not None)
+    popup = ConditionalContainer(
+        Frame(HSplit([
+            ConditionalContainer(menu_window, filter=choosing),
+            ConditionalContainer(HSplit([action_hint, action_form]), filter=editing),
+            Window(FormattedTextControl(' Enter confirm  Esc cancel '), height=1),
+        ]), title=lambda: menu_name or '', style='bg:#303a49 fg:#f2f2f2'),
+        filter=Condition(lambda: menu_name is not None),
+    )
+
+    def close_menu():
+        nonlocal menu_name, action_command
+        menu_name = action_command = None
+        app.layout.focus(wave)
+        app.invalidate()
+
+    @bindings.add('enter', filter=has_focus(wave), eager=True)
+    def open_menu(event):
+        nonlocal menu_name, menu_index, menu_options
+        if status['busy']:
+            return
+        row = wave.buffer.document.cursor_position_row
+        name = row_signals[row]
+        if name is None:
+            return
+        menu_index = 0
+        if isinstance(name, tuple):
+            menu_name = name[1]
+            menu_options = [(console.trigger_status(menu_name), 'trigger status', None),
+                            ('Show event history', 'trigger history', None)]
+            if console.s.triggers.remaining:
+                menu_options.append(('Continue paused run', 'continue', None))
+            if menu_name in console.s.triggers.rules:
+                if menu_name in console.s.triggers.active:
+                    menu_options.append(('Clear triggered status', 'trigger clear', None))
+                menu_options.append(('Remove trigger', 'trigger remove', None))
+        else:
+            menu_name = name
+            menu_options = [('Read current value', 'get', None)]
+            meta = console.s.signals[name]
+            if meta.get('writable'):
+                menu_options.append(('Set value at next tick', 'set', 'Value (decimal, 0b, 0x, or logic)'))
+                if meta.get('kind') == 'logic':
+                    menu_options.append(('Set raw bits at next tick', 'bits', 'Bit string (exact signal width)'))
+                menu_options.extend([
+                    ('Make periodic', 'periodic', 'Half-period in ticks [low high]'),
+                    ('Stop periodic drive / pending write', 'stop', None),
+                ])
+            if is_trigger_signal(meta):
+                menu_options.append(('Add or update edge trigger', 'trigger add',
+                                     'rise|fall|both log|pause [name]'))
+        # The waveform sits immediately below the one-line header. Retain
+        # the popup anchor when focus moves from the waveform into the menu.
+        info = wave.window.render_info
+        below = 2 + info.cursor_position.y if info else 2
+        height = len(menu_options) + 3
+        terminal_height = event.app.output.get_size().rows
+        menu_float.top = min(below, max(0, terminal_height - height))
+        event.app.layout.focus(menu_control)
+
+    @bindings.add('up', filter=choosing)
+    @bindings.add('down', filter=choosing)
+    def move_menu(event):
+        nonlocal menu_index
+        step = -1 if event.key_sequence[-1].key == 'up' else 1
+        menu_index = (menu_index + step) % len(menu_options)
+
+    @bindings.add('enter', filter=choosing)
+    def choose_action(event):
+        nonlocal action_command
+        option = menu_options[menu_index]
+        _, command, hint = option
+        if hint is not None:
+            action_command = option
+            action_form.buffer.reset()
+            event.app.layout.focus(action_form)
+        else:
+            line = command if command == 'continue' else shlex.join([*command.split(), menu_name])
+            close_menu()
+            dispatch(line)
+
+    def submit_action(buffer):
+        if buffer.text.strip():
+            line = shlex.join([*action_command[1].split(), menu_name]) + ' ' + ' '.join(buffer.text.splitlines())
+            close_menu()
+            dispatch(line)
+        return True
+
+    action_form.buffer.accept_handler = submit_action
+
+    @bindings.add('escape', filter=choosing | editing, eager=True)
+    def cancel_menu(event):
+        close_menu()
+
+    pause_message = ''
+    previous_focus = None
+    showing_pause = Condition(lambda: bool(pause_message))
+    pause_control = FormattedTextControl(lambda: pause_message, focusable=True, show_cursor=False)
+    pause_popup = ConditionalContainer(
+        Frame(HSplit([
+            Window(pause_control, wrap_lines=True, dont_extend_height=True),
+            Window(FormattedTextControl(' Enter / Esc dismiss '), height=1),
+        ]), title='Trigger hit', style='bg:#303a49 fg:#f2f2f2'),
+        filter=showing_pause,
+    )
+
+    @bindings.add('enter', filter=showing_pause, eager=True)
+    @bindings.add('escape', filter=showing_pause, eager=True)
+    def dismiss_pause(event):
+        nonlocal pause_message
+        pause_message = ''
+        event.app.layout.focus(previous_focus)
+
     def put(area,text,append=False):
         full=area.text+'\n'+text if append else text
         # No custom text input implementation; prompt_toolkit owns cursor and buffer.
         area.buffer.set_document(Document(full,len(full) if append else 0),bypass_readonly=True)
     def header():
-        return f' RTL LAB | {console.s.project.top} | {"working..." if status["busy"] else "ready"} | F2/F3 pan F4/F5 zoom F6 speed F7 tail F8 help F9 colors Ctrl-W focus Ctrl-Q quit '
+        return f' RTL LAB | {console.s.project.top} | {"working..." if status["busy"] else "ready"} | F2/F3 pan F4/F5 zoom F6 speed F7 tail F8 help F9 colors F10 ruler Enter actions Ctrl-W focus Ctrl-Q quit '
     def refresh():
         width=app.output.get_size().columns
         status['last_width']=width
         old=wave.buffer.document
-        text=wave_lexer.update(console.render_lines(max(1,width-1)))  # scrollbar uses one column
+        old_row = old.cursor_position_row
+        name = row_signals[old_row] if row_signals else None
+        offset = old_row - row_signals.index(name) if name is not None else 0
+        text=wave_lexer.update(console.render_lines(max(1,width-1), row_signals=row_signals))
         doc=Document(text)
-        cursor=doc.translate_row_col_to_index(min(old.cursor_position_row,doc.line_count-1),old.cursor_position_col)
+        row = min(old_row, doc.line_count-1)
+        if name is not None and name in row_signals:
+            first = row_signals.index(name)
+            last = len(row_signals) - 1 - row_signals[::-1].index(name)
+            row = min(first + offset, last)
+        cursor=doc.translate_row_col_to_index(row,old.cursor_position_col)
         wave.buffer.set_document(Document(text,cursor),bypass_readonly=True)
         app.invalidate()
     def resize(app):
         if not status['busy'] and app.output.get_size().columns!=status['last_width']: refresh()
     def dispatch(line):
-        if status['busy']: return
+        if status['busy'] or menu_name is not None or pause_message: return
         status['busy']=True; put(log,'> '+line,True); app.invalidate()
         def work():
             try: out=console.execute_many(line)
@@ -233,30 +445,41 @@ def tui(console):
                 app.loop.call_soon_threadsafe(app.exit); return
             except BaseException as e: out='Error: '+str(e)
             def done():
+                nonlocal pause_message, previous_focus
                 status['busy']=False
-                if out and not out.startswith('ticks '): put(log,out,True)
+                if out and not out.startswith('ticks '):
+                    put(log,out,True)
+                elif console.last_pause:
+                    put(log,console.last_pause,True)
                 refresh()
+                if console.last_pause:
+                    previous_focus = app.layout.current_control
+                    pause_message = console.last_pause
+                    app.layout.focus(pause_control)
             app.loop.call_soon_threadsafe(done)
         threading.Thread(target=work,daemon=True).start()
     def accept(buf):
         if status['busy']: return True
         dispatch(buf.text); return False
     entry.buffer.accept_handler=accept
-    for key,line in [('f2','scroll left'),('f3','scroll right'),('f4','zoom in'),('f5','zoom out'),('f7','tail'),('f8','help'),('f9','colors toggle')]:
+    for key,line in [('f2','scroll left'),('f3','scroll right'),('f4','zoom in'),('f5','zoom out'),('f7','tail'),('f8','help'),('f9','colors toggle'),('f10','ruler toggle')]:
         def bind(key,line):
             @bindings.add(key)
             def handler(event): dispatch(line)
         bind(key,line)
     @bindings.add('f6')
     def cycle(event): dispatch('speed '+str(1 if console.v.speed==8 else console.v.speed*2))
-    @bindings.add('c-w')
+    @bindings.add('c-w', filter=~(choosing | editing | showing_pause))
     def focus(event): event.app.layout.focus_next()
-    @bindings.add('s-tab')
+    @bindings.add('s-tab', filter=~(choosing | editing | showing_pause))
     def previous(event): event.app.layout.focus_previous()
     @bindings.add('c-q')
     def quit_app(event):
         if not status['busy']: event.app.exit()
-    layout=Layout(HSplit([Window(FormattedTextControl(header),height=1),wave,Window(height=1,char='─'),log,entry]),focused_element=entry)
+    panes = HSplit([Window(FormattedTextControl(header),height=1),wave,Window(height=1,char='─'),log,entry])
+    menu_float = Float(popup, width=43, left=0, top=0)
+    root = FloatContainer(panes, [menu_float, Float(pause_popup, width=56)])
+    layout=Layout(root,focused_element=entry)
     app=Application(layout=layout,key_bindings=bindings,full_screen=True,mouse_support=True,before_render=resize)
     app.run(pre_run=refresh)
 
@@ -311,6 +534,7 @@ def main(argv=None):
                     try:
                         out=console.execute_many(line)
                         if out: print(out)
+                        if console.last_pause: break
                     except EOFError: break
             elif a.tui: tui(console)
             else: repl(console)

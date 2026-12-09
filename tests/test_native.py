@@ -18,3 +18,12 @@ def test_native_counter(backend,exe,ext,tmp_path):
         raw=tmp_path/('full'+{'icarus':'.fst','verilator':'.vcd','ghdl':'.ghw'}[backend]); s.export_native(raw); assert raw.stat().st_size>0
         f=s.save(tmp_path/'run.rtlrun')
         with Session.restore(f) as restored: assert restored.trace.as_dict()==s.trace.as_dict()
+
+        s.add_trigger('clk', 'fall', 'pause', 'clock_break')
+        paused = s.run(3)
+        assert s.time == 51 and paused['remaining'] == 2
+        assert paused['paused'][0]['edge'] == 'fall' and s.get('clk') == '0'
+        s.clear_trigger('clock_break')
+        s.continue_run()
+        assert s.time == 53 and not s.triggers.active
+        assert s.trace.events[0]['tick'] == 51

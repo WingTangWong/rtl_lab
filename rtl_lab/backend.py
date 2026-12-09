@@ -14,6 +14,7 @@ from pathlib import Path
 class BackendError(RuntimeError): pass
 
 class NativeBackend:
+    supports_edge_breaks = True
     def __init__(self, project, files, timeout=120):
         self.tmp=tempfile.TemporaryDirectory(prefix='rtl-lab-'); self.path=Path(self.tmp.name)
         self.proc=None; self.sock=None; self.stream=None; self.log_file=None

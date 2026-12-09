@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from .backend import NativeBackend, BackendError
 from .wave import Trace
+from .triggers import is_trigger_signal, matching_edges
 
 FORMAT=1
 DIRECTIONS={'input','output','inout','internal','ref','unknown'}
@@ -106,6 +107,13 @@ def provenance(project):
         except (OSError,subprocess.TimeoutExpired): result['tools'][name]='unavailable'
     return result
 
+@dataclass
+class TriggerState:
+    rules: dict = field(default_factory=dict)
+    active: dict = field(default_factory=dict)
+    remaining: int = 0
+
+
 class Session:
     """One resident simulator. Journal is authoritative, waveform is derived.
 
@@ -160,15 +168,71 @@ class Session:
         tr=Trace(b.initial['signals']); tr.append(0,b.initial['values']); return b,tr,list(b.initial.get('warnings',[]))
 
     @staticmethod
-    def _apply(b,tr,cmd):
-        r=b.request(cmd)
-        if cmd['op']=='run':
-            for t,diff in r['changes']: tr.append(t,diff)
-            tr.append(r['time'],r['values'])
-        return r
+    def _apply(b, tr, trigger_state, cmd, *, live=False):
+        op = cmd['op']
+        if op.startswith('trigger_'):
+            name = cmd['name']
+            if op == 'trigger_add':
+                rule = cmd['rule']
+                meta = tr.signals.get(rule['signal'], {})
+                if not is_trigger_signal(meta):
+                    raise ValueError('Triggers require a visible single-bit logic signal')
+                trigger_state.rules[name] = rule
+                if name not in tr.trigger_names:
+                    tr.trigger_names.append(name)
+            elif op == 'trigger_remove':
+                trigger_state.rules.pop(name)
+                if not any(event['name'] == name for event in tr.events):
+                    tr.trigger_names.remove(name)
+            trigger_state.active.pop(name, None)
+            return {}
+        if op != 'run':
+            return b.request(cmd)
+
+        break_on = {name: rule for name, rule in trigger_state.rules.items()
+                    if live and rule['action'] == 'pause'}
+        request = {'op': 'run', 'ticks': cmd['ticks']}
+        if break_on and not getattr(b, 'supports_edge_breaks', False):
+            # Backends without native edge breaks can still advance one tick at a time.
+            changes = []
+            previous = {rule['signal']: tr.value(rule['signal'], tr.end) for rule in break_on.values()}
+            for _ in range(cmd['ticks']):
+                result = b.request({'op': 'run', 'ticks': 1})
+                changes.extend(result['changes'])
+                if next(matching_edges(break_on, previous, result['values']), None):
+                    break
+                previous = result['values']
+            result['changes'] = changes
+        else:
+            if break_on:
+                request['break_on'] = break_on
+            result = b.request(request)
+
+        start = tr.end
+        active = {}
+        events = []
+        previous = {rule['signal']: tr.value(rule['signal'], start)
+                    for rule in trigger_state.rules.values()}
+        for tick, diff in result['changes']:
+            for name, rule, edge in matching_edges(trigger_state.rules, previous, diff):
+                event = {'name': name, 'signal': rule['signal'], 'edge': edge,
+                         'action': rule['action'], 'tick': tick}
+                active[name] = event
+                events.append(event)
+            if previous:
+                previous.update((name, value) for name, value in diff.items() if name in previous)
+            tr.append(tick, diff)
+        tr.append(result['time'],result['values'])
+        tr.events.extend(events)
+        paused = [event for event in events if event['action'] == 'pause' and event['tick'] == tr.end]
+        trigger_state.active = active
+        trigger_state.remaining = cmd.get('requested', cmd['ticks']) - (tr.end - start) if paused else 0
+        if events:
+            result.update(events=events, paused=paused, remaining=trigger_state.remaining)
+        return result
 
     def _prefix(self,cursor):
-        out=copy.deepcopy(self.journal[:cursor.index]);
+        out=copy.deepcopy(self.journal[:cursor.index])
         if cursor.offset: out.append({'op':'run','ticks':cursor.offset})
         return out
 
@@ -183,26 +247,31 @@ class Session:
         b=None
         try:
             b,tr,warnings=self._start(project,files)
-            for cmd in self._prefix(cursor): self._apply(b,tr,cmd)
+            triggers = TriggerState()
+            for cmd in self._prefix(cursor): self._apply(b,tr,triggers,cmd)
         except BaseException as e:
             if b: b.close(graceful=False)
             self.last_error=str(e); raise
         old=self.backend; self.backend=b; self.trace=tr; self.cursor=cursor; self.warnings=warnings
-        self.project=copy.deepcopy(project); self.files=dict(files)
+        self.project=copy.deepcopy(project); self.files=dict(files); self.triggers=triggers
         if old: old.close()
 
     def _record(self,cmd):
         if self.backend is None: raise BackendError('Simulator unavailable; use replay to recover')
-        try: r=self._apply(self.backend,self.trace,cmd)
+        start = self.time
+        try: r=self._apply(self.backend,self.trace,self.triggers,cmd,live=True)
         except BaseException as e:
             self.last_error=str(e)
             # Keep committed history intact. Recover only from journal, never from
             # an uncertain native process state after an interrupted command.
             self.backend.close(graceful=False); self.backend=None
             raise
+        if cmd['op'] == 'run' and self.time - start < cmd['ticks']:
+            cmd = {**cmd, 'requested': cmd['ticks'], 'ticks': self.time - start}
         if self.can_redo:
             self.audit.append({'op':'branch','cursor':asdict(self.cursor),'discarded':copy.deepcopy(self.journal[self.cursor.index:])})
         self.journal=self._prefix(self.cursor)+[copy.deepcopy(cmd)]; self.cursor=Cursor(len(self.journal)); self.audit.append(copy.deepcopy(cmd))
+        self.audit.extend({'op': 'trigger_hit', **event} for event in r.get('events', []))
         return r
 
     def set(self,name,value):
@@ -220,6 +289,34 @@ class Session:
         return self._record({'op':'stop','name':name})
     def run(self,ticks=1): return self._record({'op':'run','ticks':_count(ticks)})
     step=run
+
+    def add_trigger(self, signal, edge, action, name=None):
+        meta = self.signals.get(signal, {})
+        if not is_trigger_signal(meta):
+            raise ValueError('Triggers require a visible single-bit logic signal')
+        if edge not in ('rise', 'fall', 'both') or action not in ('log', 'pause'):
+            raise ValueError('Use edge rise|fall|both and action log|pause')
+        name = signal if name is None else name
+        if not name or not name.isprintable() or not name.strip():
+            raise ValueError('Trigger name must be printable and nonempty')
+        return self._record({'op': 'trigger_add', 'name': name,
+                             'rule': {'signal': signal, 'edge': edge, 'action': action}})
+
+    def clear_trigger(self, name):
+        if name not in self.triggers.rules:
+            raise KeyError(name)
+        return self._record({'op': 'trigger_clear', 'name': name})
+
+    def remove_trigger(self, name):
+        if name not in self.triggers.rules:
+            raise KeyError(name)
+        return self._record({'op': 'trigger_remove', 'name': name})
+
+    def continue_run(self):
+        if not self.triggers.remaining:
+            raise ValueError('No paused run has ticks remaining')
+        return self.run(self.triggers.remaining)
+
     def get(self,name):
         if name not in self.signals: raise KeyError(name)
         return self.trace.value(name,self.time)
@@ -265,7 +362,8 @@ class Session:
         project=copy.deepcopy(self.project); project.native_waves=True
         b,tr,_=self._start(project,self.files)
         try:
-            for cmd in self._prefix(self.cursor): self._apply(b,tr,cmd)
+            triggers = TriggerState()
+            for cmd in self._prefix(self.cursor): self._apply(b,tr,triggers,cmd)
             if tr.as_dict()!=self.trace.as_dict(): raise RuntimeError('Native-trace replay diverged from recorded samples')
             return b.export_native(path,project.backend,project.top)
         finally: b.close()

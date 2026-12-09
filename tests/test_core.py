@@ -107,3 +107,69 @@ def test_unknown_states_and_bus_export(tmp_path):
     tr=Trace({'top.x':{'width':4,'kind':'logic'},'top.z':{'width':1,'kind':'logic'}})
     tr.append(0,{'top.x':'10XZ','top.z':'Z'}); tr.append(2,{'top.x':'10XZ','top.z':'1'}); tr.export(tmp_path/'unknown.vcd',tick_ps=10)
     v=(tmp_path/'unknown.vcd').read_text(); assert 'b10xz' in v and '#20' in v
+
+
+def test_edge_triggers_pause_resume_and_replay(session, tmp_path):
+    s = session
+    s.add_trigger('clk', 'rise', 'pause', 'breakpoint')
+    s.add_trigger('clk', 'both', 'log', 'edges')
+    s.periodic('clk', 2)
+    result = s.run(7)
+    assert s.time == 3 and result['remaining'] == 4
+    assert [hit['name'] for hit in result['paused']] == ['breakpoint']
+    assert s.journal[-1] == {'op': 'run', 'ticks': 3, 'requested': 7}
+    assert s.get('clk') == '1'
+    assert 'edges' not in s.signals
+
+    s.clear_trigger('breakpoint')
+    assert 'breakpoint' not in s.triggers.active and s.triggers.remaining == 4
+    assert s.trace.events[0]['tick'] == 3
+    bundle = s.save(tmp_path / 'triggers.rtlrun')
+    with Session.restore(bundle, backend_factory=FakeBackend) as restored:
+        assert restored.triggers == s.triggers
+        assert restored.trace.events == s.trace.events
+
+    result = s.continue_run()
+    assert s.time == 7 and result['remaining'] == 0
+    assert [(hit['tick'], hit['edge']) for hit in s.trace.events if hit['name'] == 'edges'] == [
+        (3, 'rise'), (5, 'fall'), (7, 'rise')]
+    assert s.triggers.active['breakpoint']['tick'] == 7
+
+    # A fresh run clears the latch while preserving events and their marks.
+    s.run(1)
+    assert not s.triggers.active and not s.triggers.remaining
+    assert len([entry for entry in s.audit if entry['op'] == 'trigger_hit']) == 5
+    assert s.replay()
+    s.seek_time(2)
+    assert not s.trace.events and not s.triggers.active
+    s.seek_time(8)
+    assert len(s.trace.events) == 5
+    rows = Viewport(columns=12, follow=False).render(s.trace).splitlines()
+    log_row = next(row for row in rows if row.startswith('^ edges'))
+    assert [i for i, ch in enumerate(log_row[25:]) if ch == '^'] == [3, 5, 7]
+
+
+def test_trigger_on_settled_edges_and_new_run(session):
+    s = session
+    c = Console(s)
+    c.execute('trigger add clk fall pause')
+    c.execute('set clk 1')
+    c.execute('run 2')
+    assert not s.trace.events
+    c.execute('set clk X')
+    c.execute('run 1')
+    c.execute('set clk 0')
+    c.execute('run 1')
+    assert not s.trace.events  # Unknown-to-low is not a falling edge.
+    c.execute('set clk 1')
+    c.execute('run 1')
+    c.execute('set clk 0')
+    assert 'Paused at tick 6' in c.execute_many('run 10\nrun 2')
+    assert s.time == 6 and s.triggers.remaining == 9
+    assert 'Triggered at tick 6' in c.execute('trigger status clk')
+    c.execute('run 2')
+    assert s.time == 8 and s.triggers.remaining == 0
+    assert 'Armed' in c.execute('trigger status clk')
+    c.execute('trigger remove clk')
+    assert 'Tick 6' in c.execute('trigger history clk')
+    assert 'Removed' in c.execute('trigger status clk')

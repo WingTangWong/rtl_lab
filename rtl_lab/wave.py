@@ -10,6 +10,8 @@ class Trace:
     signals: dict = field(default_factory=dict)
     changes: dict = field(default_factory=dict)
     end: int = 0
+    trigger_names: list = field(default_factory=list)
+    events: list = field(default_factory=list)
 
     def append(self, tick, values):
         if tick < self.end:
@@ -41,14 +43,20 @@ class Trace:
             seq = [[0, initial]] if initial is not None else []
             seq.extend([t-start, v] for t,v in self.changes.get(n, []) if start < t <= end)
             out.changes[n] = seq
+        out.trigger_names = self.trigger_names.copy()
+        out.events = [{**event, 'tick': event['tick'] - start} for event in self.events
+                      if start <= event['tick'] <= end]
         return out
 
     def as_dict(self):
-        return {'signals': self.signals, 'changes': self.changes, 'end': self.end}
+        data = {'signals': self.signals, 'changes': self.changes, 'end': self.end}
+        if self.trigger_names:
+            data.update(trigger_names=self.trigger_names, events=self.events)
+        return data
 
     @classmethod
     def from_dict(cls, d):
-        return cls(d['signals'], d['changes'], d['end'])
+        return cls(d['signals'], d['changes'], d['end'], d.get('trigger_names', []), d.get('events', []))
 
     def export(self, path, *, tick_ps, start=0, end=None, names=None):
         path = Path(path); tr = self.slice(start, end, names)
@@ -178,6 +186,9 @@ class Viewport:
     heights: dict = field(default_factory=dict)
     formats: dict = field(default_factory=dict)
     columns_per_tick: int = 1
+    ruler: bool = False
+    major_grid: int | str = 'auto'
+    minor_grid: int | str = 'auto'
 
     def __post_init__(self):
         self.row_height = self._height(self.row_height)
@@ -188,6 +199,19 @@ class Viewport:
             raise ValueError('Viewport scale and columns must be positive')
         if self.ticks_per_column > 1 and self.columns_per_tick > 1:
             raise ValueError('Use either ticks per column or columns per tick')
+        self.major_grid = self.grid_interval(self.major_grid)
+        self.minor_grid = self.grid_interval(self.minor_grid)
+
+    @staticmethod
+    def grid_interval(value):
+        if value == 'auto':
+            return value
+        if value == 'off':
+            return 0
+        interval = int(value)
+        if interval < 0:
+            raise ValueError('Grid interval must be auto, off, or a positive number of ticks')
+        return interval
 
     @staticmethod
     def _height(h):
@@ -237,7 +261,7 @@ class Viewport:
     def _cells(self, trace, name):
         seq = trace.changes.get(name, [])
         for c in range(self.columns):
-            a = self.start+(c//self.columns_per_tick)*self.ticks_per_column
+            a = self._column_tick(c)
             if a > trace.end:
                 yield None, False, False, False
                 continue
@@ -249,7 +273,42 @@ class Viewport:
             mixed = i<j  # One or more transitions hidden inside a zoomed-out column.
             yield v, edge or mixed, mixed, True
 
-    def render_lines(self, trace, names=None, tick_ps=1000):
+    def _column_tick(self, column):
+        return self.start + (column // self.columns_per_tick) * self.ticks_per_column
+
+    def _ruler_lines(self, end):
+        # Choose a decimal tick interval that leaves room for labels at this scale.
+        spacing = max(8, len(str(end)) + 1)
+        minimum = (spacing * self.ticks_per_column + self.columns_per_tick - 1) // self.columns_per_tick
+        magnitude = 10 ** (len(str(minimum)) - 1)
+        interval = next(n * magnitude for n in (1, 2, 5, 10) if n * magnitude >= minimum)
+        major = interval if self.major_grid == 'auto' else self.major_grid
+        minor = max(1, interval // 5) if self.minor_grid == 'auto' else self.minor_grid
+
+        labels = [' '] * self.columns
+        marks = []
+        backgrounds = []
+        for column in range(self.columns):
+            start = self._column_tick(column)
+            stop = min(end + 1, start + self.ticks_per_column)
+            tick = start + (-start % interval)
+            style, mark = '', ' '
+            if column % self.columns_per_tick == 0 and start < stop:
+                if major and start + (-start % major) < stop:
+                    style, mark = 'bg:#344053', '┬'
+                elif minor and start + (-start % minor) < stop:
+                    style, mark = 'bg:#252c38', '╷'
+                if tick < stop:
+                    mark = '┬'
+                    label = str(tick)
+                    if column + len(label) <= self.columns:
+                        labels[column:column + len(label)] = label
+            marks.append((style, mark))
+            backgrounds.append(style)
+        lines = [[('', f'{"TICK":24} {"".join(labels)}')], [('', ' ' * 25), *marks]]
+        return lines, backgrounds
+
+    def render_lines(self, trace, names=None, tick_ps=1000, *, row_signals=None):
         """Rows of (style, text) fragments, usable by prompt_toolkit or plain CLI."""
         if self.follow: self.tail(trace.end)
         self.clamp(trace.end)
@@ -262,8 +321,16 @@ class Viewport:
                 (UNKNOWN,'x unknown'),('', '  '),(HIGH_Z,'z high-Z'),('', '  │ edge  '),
                 (BUS,'= bus/value'),('', '  · no sample')],
                [('', f'{"SIGNAL":24} {"WAVEFORM"[:self.columns]:{self.columns}}  CURRENT')]]
+        if trace.trigger_names:
+            out[1].extend([('', '  '), (UNKNOWN, '^ trigger')])
+        backgrounds = [''] * self.columns
+        if self.ruler:
+            ruler, backgrounds = self._ruler_lines(trace.end)
+            out.extend(ruler)
         right = max([7,*[len(self.display_value(trace,n,trace.end)) for n in names]])
         out.append([('', '─'*(24+1+self.columns+2+right))])
+        if row_signals is not None:
+            row_signals[:] = [None] * len(out)
         for n in names:
             m=trace.signals[n]; height=self.heights.get(n,self.row_height); middle=height//2
             cells=list(self._cells(trace,n)); is_scalar=scalar(m)
@@ -311,8 +378,31 @@ class Viewport:
             style=logic_style(current) if is_scalar else (BUS if current is not None else '')
             label=n if len(n)<=24 else n[:23]+'…'
             for r,row in enumerate(grid):
+                if row_signals is not None:
+                    row_signals.append(n)
+                if self.ruler:
+                    row = [(' '.join(filter(None, (style, bg))), char)
+                           for (style, char), bg in zip(row, backgrounds)]
                 out.append([('',f'{label if r==middle else "":24} '),*row,
                             ('','  '),(style,value if r==middle else '')])
+        event_ticks = {name: [] for name in trace.trigger_names}
+        for event in trace.events:
+            event_ticks[event['name']].append(event['tick'])
+        for name, ticks in event_ticks.items():
+            label = f'^ {name}'
+            if len(label) > 24:
+                label = label[:23] + '…'
+            row = [('', f'{label:24} ')]
+            for column, bg in enumerate(backgrounds):
+                start = self._column_tick(column)
+                i = bisect_right(ticks, start - 1)
+                hit = (column % self.columns_per_tick == 0 and i < len(ticks)
+                       and ticks[i] < start + self.ticks_per_column)
+                style = f'{UNKNOWN} {bg}'.strip() if hit else bg
+                row.append((style, '^' if hit else ' '))
+            out.append(row)
+            if row_signals is not None:
+                row_signals.append(('trigger', name))
         if not self.colors:
             out=[[('',text) for _,text in line] for line in out]
         return out
