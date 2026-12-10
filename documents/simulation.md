@@ -1,6 +1,6 @@
 # Simulation workflows
 
-[Main README](../README.md) · [CLI Guide](cli.md) · [Python API](python.md) · **Simulation Workflows** · [Waveforms and Hierarchy](waveforms.md) · [Architecture and Validation](architecture.md) · [Changelog](changelog.md) · [Tick Tock Example](../examples/tick_tock/README.md)
+[Main README](../README.md) · [CLI Guide](cli.md) · [Python API](python.md) · **Simulation Workflows** · [Waveforms and Hierarchy](waveforms.md) · [Architecture and Validation](architecture.md) · [Changelog](changelog.md) · [Counter Example](../examples/counter/README.md) · [Tick Tock Example](../examples/tick_tock/README.md)
 
 Control simulation time, schedule input changes, and save runs you can replay later.
 

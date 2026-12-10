@@ -34,4 +34,13 @@ On Linux, install your simulator separately and run the same Python environment 
 - [Waveforms and hierarchy](documents/waveforms.md) — select signals, inspect modules, customize the TUI, and export traces.
 - [Architecture and validation](documents/architecture.md) — understand the simulator worker and run the test suite.
 - [Changelog](documents/changelog.md) — review what changed in each release.
+
+## Examples
+
+- [Counter example](examples/counter/README.md) — drive an external clock and observe a 4-bit counter wrap.
 - [Tick Tock example](examples/tick_tock/README.md) — run a multi-file counter design in SystemVerilog or VHDL.
+- [Flip-flops and latches](examples/flip_flops/README.md) — compare unclocked latches and clocked flip-flops.
+- [Tri-state line buffers](examples/tri_state_line_buffers/README.md) — compare direct and latched values with output enable.
+- [3-to-8 decoder and demultiplexer](examples/mux_3_in_8_out/README.md) — route a bit to one of eight outputs and hold the selection.
+- [8-bit serial-in, parallel-out](examples/shift_in_parallel_out/README.md) — shift in a byte and hold a captured parallel output.
+- [8-bit parallel-in, serial-out](examples/parallel_in_shift_out/README.md) — send a byte most significant bit first with an optional held output.

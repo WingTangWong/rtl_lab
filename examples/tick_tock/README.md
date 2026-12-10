@@ -1,6 +1,6 @@
 # Tick Tock
 
-[Main README](../../README.md) · [CLI Guide](../../documents/cli.md) · [Python API](../../documents/python.md) · [Simulation Workflows](../../documents/simulation.md) · [Waveforms and Hierarchy](../../documents/waveforms.md) · [Architecture and Validation](../../documents/architecture.md) · [Changelog](../../documents/changelog.md) · **Tick Tock Example**
+[Main README](../../README.md) · [CLI Guide](../../documents/cli.md) · [Python API](../../documents/python.md) · [Simulation Workflows](../../documents/simulation.md) · [Waveforms and Hierarchy](../../documents/waveforms.md) · [Architecture and Validation](../../documents/architecture.md) · [Changelog](../../documents/changelog.md) · [Counter Example](../counter/README.md) · **Tick Tock Example**
 
 This example has the same four modules in VHDL and SystemVerilog. Load one set of source files at a time.
 
@@ -35,9 +35,13 @@ rtl-lab load examples/tick_tock/tick_tock_clock.vhd \
   examples/tick_tock/tick_tock.vhd --top tick_tock --tui
 ```
 
+## Run the warmup
+
+Add `--script examples/tick_tock/warmup.commands` to either load command above. The [warmup script](warmup.commands) asserts reset with the clock disabled, then releases reset and enables the clock. It runs for 100 more ticks, about five clock periods at the default resolution. The TUI opens at tick 101 with `count = 00000101` and `overflow_count = 00000000`.
+
 ## Check rollover
 
-At the RTL Lab prompt, reset the design, release reset, and run to the tick before the first rollover.
+Start a fresh run without the warmup script. At the RTL Lab prompt, reset the design, release reset, and run to the tick before the first rollover.
 
 ```text
 watch q q_n count overflow overflow_count

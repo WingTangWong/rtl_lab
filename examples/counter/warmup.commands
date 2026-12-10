@@ -1,0 +1,11 @@
+# Hold reset through the first rising edge of the external clock.
+set rst 1
+set en 0
+periodic clk 5
+run 10
+
+# Enable counting and stop at the first rollover.
+set rst 0
+set en 1
+watch clk rst en count overflow
+run until 166

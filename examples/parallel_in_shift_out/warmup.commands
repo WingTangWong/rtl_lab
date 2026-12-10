@@ -1,0 +1,23 @@
+watch clk rst load shift_en latch_en parallel_in serial_out latched_out
+set rst 1
+set load 0
+set shift_en 0
+set latch_en 0
+set parallel_in 0xA5
+periodic clk 1
+run 2
+
+# A load edge presents the most significant bit on serial_out.
+set rst 0
+set load 1
+run 2
+
+# Capture the outgoing MSB while shifting once.
+set load 0
+set shift_en 1
+set latch_en 1
+run 2
+
+# Shift twice more while the captured output holds its first bit.
+set latch_en 0
+run 4

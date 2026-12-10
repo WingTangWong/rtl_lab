@@ -1,6 +1,6 @@
 # Waveforms and hierarchy
 
-[Main README](../README.md) · [CLI Guide](cli.md) · [Python API](python.md) · [Simulation Workflows](simulation.md) · **Waveforms and Hierarchy** · [Architecture and Validation](architecture.md) · [Changelog](changelog.md) · [Tick Tock Example](../examples/tick_tock/README.md)
+[Main README](../README.md) · [CLI Guide](cli.md) · [Python API](python.md) · [Simulation Workflows](simulation.md) · **Waveforms and Hierarchy** · [Architecture and Validation](architecture.md) · [Changelog](changelog.md) · [Counter Example](../examples/counter/README.md) · [Tick Tock Example](../examples/tick_tock/README.md)
 
 Choose signals to display, inspect the design hierarchy, and export waveform data.
 

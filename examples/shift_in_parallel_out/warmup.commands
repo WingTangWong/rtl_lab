@@ -1,0 +1,34 @@
+watch clk rst shift_en serial_in latch_en parallel_out latched_out
+set rst 1
+set shift_en 0
+set latch_en 0
+set serial_in 0
+periodic clk 1
+run 2
+set rst 0
+set shift_en 1
+
+# Send 0xA5 one bit per rising edge, most significant bit first.
+set serial_in 1
+run 2
+set serial_in 0
+run 2
+set serial_in 1
+run 2
+set serial_in 0
+run 2
+run 2
+set serial_in 1
+run 2
+set serial_in 0
+run 2
+set serial_in 1
+run 2
+
+# Capture the completed byte, then shift once more with the output held.
+set shift_en 0
+set latch_en 1
+run 2
+set shift_en 1
+set latch_en 0
+run 2

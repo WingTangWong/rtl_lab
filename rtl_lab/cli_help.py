@@ -75,9 +75,9 @@ STARTUP_HELP = """Startup scripts
   stops the script and opens the UI at the hit.
 
 Examples
-  rtl-lab load examples/counter.sv --script warmup.commands --tui
+  rtl-lab load examples/counter/counter.sv --script warmup.commands --tui
   rtl-lab restore counter.rtlrun --script warmup.commands --tui
-  rtl-lab load examples/counter.sv --script examples/counter.commands --batch
+  rtl-lab load examples/counter/counter.sv --script examples/counter/warmup.commands --batch
 In the REPL or TUI
   Enter 'help script' for startup behavior and 'help COMMAND' for examples.
   Enter 'help run until' for bounded runs or 'help set event' for scheduled

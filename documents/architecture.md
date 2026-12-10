@@ -1,6 +1,6 @@
 # Architecture and validation
 
-[Main README](../README.md) · [CLI Guide](cli.md) · [Python API](python.md) · [Simulation Workflows](simulation.md) · [Waveforms and Hierarchy](waveforms.md) · **Architecture and Validation** · [Changelog](changelog.md) · [Tick Tock Example](../examples/tick_tock/README.md)
+[Main README](../README.md) · [CLI Guide](cli.md) · [Python API](python.md) · [Simulation Workflows](simulation.md) · [Waveforms and Hierarchy](waveforms.md) · **Architecture and Validation** · [Changelog](changelog.md) · [Counter Example](../examples/counter/README.md) · [Tick Tock Example](../examples/tick_tock/README.md)
 
 RTL Lab runs each simulation in an isolated worker and reconstructs earlier state by replaying its journal.
 

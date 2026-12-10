@@ -1,0 +1,24 @@
+# Reset the flip-flops and the SR latch. Open the D latch with D high.
+watch clk rst s r gate d q_sr q_sr_n q_dl q_dl_n q_d q_d_n q_da q_da_n q_jk q_jk_n q_t q_t_n
+set rst 1
+set s 0
+set r 1
+set gate 1
+set d 1
+set j 1
+set k 1
+set t 1
+periodic clk 1
+run 2
+
+# Release reset, set the SR latch, and close the D latch.
+set rst 0
+set r 0
+set s 1
+set gate 0
+run 6
+
+# Assert reset on a falling edge to expose the synchronous/asynchronous difference.
+set rst 1
+set d 0
+run 1

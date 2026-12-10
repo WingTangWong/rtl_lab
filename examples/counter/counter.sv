@@ -1,5 +1,5 @@
 `timescale 1ns/1ps
-module counter_with_overflow (
+module counter (
     input  logic clk,
     input  logic rst,
     input  logic en,

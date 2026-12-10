@@ -1,0 +1,11 @@
+watch sel data_in latch_en y_direct y_latched
+set sel 2
+set data_in 1
+set latch_en 1
+run 1
+
+# Hold the selected output while changing the direct path.
+set latch_en 0
+run 1
+set sel 5
+run 1

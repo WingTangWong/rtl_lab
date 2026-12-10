@@ -1,29 +1,29 @@
 # Command-line guide
 
-[Main README](../README.md) · **CLI Guide** · [Python API](python.md) · [Simulation Workflows](simulation.md) · [Waveforms and Hierarchy](waveforms.md) · [Architecture and Validation](architecture.md) · [Changelog](changelog.md) · [Tick Tock Example](../examples/tick_tock/README.md)
+[Main README](../README.md) · **CLI Guide** · [Python API](python.md) · [Simulation Workflows](simulation.md) · [Waveforms and Hierarchy](waveforms.md) · [Architecture and Validation](architecture.md) · [Changelog](changelog.md) · [Counter Example](../examples/counter/README.md) · [Tick Tock Example](../examples/tick_tock/README.md)
 
 Load HDL from a shell, then drive and inspect the simulation in the REPL or the full-screen TUI. Run the examples from the repository root.
 
 ## First run
 
 ```sh
-rtl-lab load examples/counter.sv --tui
+rtl-lab load examples/counter/counter.sv --tui
 ```
 
 By default, `.sv` and `.v` use Icarus. VHDL files (`.vhd` and `.vhdl`) use GHDL if it is on `PATH`, then fall back to NVC. The top module or entity defaults to the first source's filename stem. Use `--backend` to select an engine explicitly.
 
 ```sh
-rtl-lab load examples/counter.sv --backend verilator --top counter --tui
-rtl-lab load examples/counter.vhd --tui
-rtl-lab load examples/counter.vhd --backend nvc --top counter --tui
+rtl-lab load examples/counter/counter.sv --backend verilator --top counter --tui
+rtl-lab load examples/counter/counter.vhd --tui
+rtl-lab load examples/counter/counter.vhd --backend nvc --top counter --tui
 ```
 
 If static port discovery fails, unknown directions are intentionally not writable. Supply explicit port metadata to continue the initial experiment:
 
 ```sh
-rtl-lab load examples/counter.sv --tui \
+rtl-lab load examples/counter/counter.sv --tui \
     --direction clk=input --direction rst=input \
-    --direction en=input --direction count=output
+    --direction en=input --direction count=output --direction overflow=output
 ```
 
 Without `--tui`, use the standard prompt-toolkit REPL. Both have normal editable input, history, completion and paste support. The TUI shows a live waveform pane and a separate scrollable log. Commands execute in a worker thread, and the simulator itself runs in a separate process.
@@ -57,14 +57,14 @@ rtl-lab load examples/tick_tock/tick_tock_clock.sv \
   examples/tick_tock/tick_tock.sv --top tick_tock --tui
 ```
 
-See the [Tick Tock example](../examples/tick_tock/README.md) for the VHDL source list and expected results.
+See the [Counter example](../examples/counter/README.md) for the external clock setup and rollover warmup. See the [Tick Tock example](../examples/tick_tock/README.md) for the VHDL source list and expected results.
 
 ## Startup scripts and batch mode
 
 Use `--script FILE` with `load` or `restore` to run one RTL Lab command per line before opening the interactive prompt. Add `--tui` to open the full-screen UI at the resulting tick, with the script's commands and results in the log pane.
 
 ```sh
-rtl-lab load examples/counter.sv --script warmup.commands --tui
+rtl-lab load examples/counter/counter.sv --script warmup.commands --tui
 rtl-lab restore counter.rtlrun --script warmup.commands --tui
 ```
 
@@ -77,14 +77,14 @@ periodic clk 5
 run 10
 set rst 0
 set en 1
-watch clk rst en count
+watch clk rst en count overflow
 run until 50
 ```
 
 A pause trigger stops the startup script and opens the UI at the hit. Remaining script lines are skipped. Use `continue` to resume the paused simulation run. Include `quit` in the script to exit immediately, optionally after `save FILE.rtlrun`. Use `--batch` to exit at the end of a script even if it has no `quit`.
 
 ```sh
-rtl-lab load examples/counter.sv --script examples/counter.commands --batch
+rtl-lab load examples/counter/counter.sv --script examples/counter/warmup.commands --batch
 ```
 
 ## Find command help

@@ -12,7 +12,7 @@ def test_native_counter(backend,exe,ext,tmp_path):
     # Exercise automatic port directions on NVC. The other smoke cases
     # also run on systems where their metadata tools are unavailable.
     directions = {} if backend == 'nvc' else {'clk':'input','rst':'input','en':'input','count':'output'}
-    with Session.load(HERE/f'counter.{ext}',backend=backend,directions=directions) as s:
+    with Session.load(HERE/'counter'/f'counter.{ext}',backend=backend,directions=directions) as s:
         assert s.signals['count']['direction']=='output'
         s.set('rst',1); s.set('en',0); s.periodic('clk',5); s.run(10); assert s.get('count')=='0000'
         s.set('rst',0); s.set('en',1); s.run(40); assert s.get('count')=='0100'

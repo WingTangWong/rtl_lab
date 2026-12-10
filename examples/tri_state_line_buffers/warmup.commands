@@ -1,0 +1,15 @@
+watch d latch_en oe q_direct q_tri q_latched q_latched_tri
+set d 1
+set latch_en 1
+set oe 1
+run 1
+
+# Close the latch before changing the input.
+set latch_en 0
+run 1
+set d 0
+run 1
+
+# Disconnect the tri-state outputs while keeping the stored bit.
+set oe 0
+run 1

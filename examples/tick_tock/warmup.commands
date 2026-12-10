@@ -1,0 +1,10 @@
+# Reset with the built-in clock disabled, then release reset and enable it.
+set rst_n 0
+set en_n 1
+run 1
+set rst_n 1
+set en_n 0
+
+# Observe about five full clock periods at the default 1 ns per tick.
+watch q q_n rst_n en_n count overflow overflow_count
+run 100

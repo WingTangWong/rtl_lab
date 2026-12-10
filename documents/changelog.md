@@ -1,6 +1,6 @@
 # Changelog
 
-[Main README](../README.md) · [CLI Guide](cli.md) · [Python API](python.md) · [Simulation Workflows](simulation.md) · [Waveforms and Hierarchy](waveforms.md) · [Architecture and Validation](architecture.md) · **Changelog** · [Tick Tock Example](../examples/tick_tock/README.md)
+[Main README](../README.md) · [CLI Guide](cli.md) · [Python API](python.md) · [Simulation Workflows](simulation.md) · [Waveforms and Hierarchy](waveforms.md) · [Architecture and Validation](architecture.md) · **Changelog** · [Counter Example](../examples/counter/README.md) · [Tick Tock Example](../examples/tick_tock/README.md)
 
 ## 0.1.6
 
@@ -32,4 +32,4 @@
 - **Signal actions in the TUI.** Press Enter on a waveform signal row to inspect its current value. For writable signals, the menu also lets you stage a value, enter raw bits for logic signals, start periodic drive, or cancel a drive or pending write.
 - **Time ruler and grid.** F10 toggles a tick ruler that follows panning and zoom. Major and minor markers can be configured or hidden independently. Ruler settings are saved in run bundles.
 - **Replayable edge triggers.** Rising and falling edges on single-bit signals can add `^` marks to named event rows or pause a run at the matching tick. The TUI popup reports the hit, and the event menu lets you inspect, clear, or resume it. Clearing the triggered status preserves the marks and event history. Trigger state and events are reconstructed during replay and restore.
-- **SystemVerilog example.** Added [`counter0.sv`](../examples/counter0.sv), a counter that updates on each rising clock edge when enabled.
+- **SystemVerilog example.** Added `counter0.sv`, an enabled rising-edge counter. It now lives in the consolidated [Counter example](../examples/counter/README.md).

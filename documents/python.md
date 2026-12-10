@@ -1,6 +1,6 @@
 # Python API
 
-[Main README](../README.md) · [CLI Guide](cli.md) · **Python API** · [Simulation Workflows](simulation.md) · [Waveforms and Hierarchy](waveforms.md) · [Architecture and Validation](architecture.md) · [Changelog](changelog.md) · [Tick Tock Example](../examples/tick_tock/README.md)
+[Main README](../README.md) · [CLI Guide](cli.md) · **Python API** · [Simulation Workflows](simulation.md) · [Waveforms and Hierarchy](waveforms.md) · [Architecture and Validation](architecture.md) · [Changelog](changelog.md) · [Counter Example](../examples/counter/README.md) · [Tick Tock Example](../examples/tick_tock/README.md)
 
 Import RTL Lab from Python 3.10 or newer. Use `Session` as a context manager to close the simulator when the block ends. Run these examples from the repository root.
 
@@ -9,7 +9,7 @@ Import RTL Lab from Python 3.10 or newer. Use `Session` as a context manager to 
 ```python
 from rtl_lab import Session, Cursor
 
-with Session.load('examples/counter.sv', backend='icarus') as sim:
+with Session.load('examples/counter/counter.sv', backend='icarus') as sim:
     print(sim.signals)
     sim.set('rst', 1)
     sim.set('en', 0)
@@ -50,7 +50,7 @@ The initial bundle captures these source bytes. Rebuild from edited original fil
 ```python
 from rtl_lab import Session
 
-with Session.load('examples/counter.sv') as sim:
+with Session.load('examples/counter/counter.sv') as sim:
     sim.set('rst', 0)
     sim.periodic('clk', half_period=5)
     sim.schedule_set('rst', 1, start=20, duration=7)
