@@ -29,3 +29,33 @@ def test_native_counter(backend,exe,ext,tmp_path):
         s.continue_run()
         assert s.time == 53 and not s.triggers.active
         assert s.trace.events[0]['tick'] == 51
+
+
+
+@pytest.mark.parametrize(('backend', 'ext', 'exe'), [('icarus', 'sv', 'iverilog'), ('nvc', 'vhd', 'nvc')])
+def test_tick_tock_hierarchy(backend, ext, exe):
+    from rtl_lab.cli import Console
+
+    if not shutil.which(exe) or importlib.util.find_spec('cocotb') is None:
+        pytest.skip(f'{exe}/cocotb not installed')
+    if ext == 'sv' and importlib.util.find_spec('pyslang') is None:
+        pytest.skip('pyslang not installed')
+    names = ('tick_tock_clock', 'tick_tock_counter', 'tick_tock_overflows', 'tick_tock')
+    files = [HERE / 'tick_tock' / f'{name}.{ext}' for name in names]
+    with Session.load(files, backend=backend, top='tick_tock') as session:
+        console = Console(session)
+        diagram = console.execute('hierarchy')
+        assert f'▾ u_counter · tick_tock_counter  (tick_tock_counter.{ext})' in diagram
+        assert 'u_clock.q ── q ──▶ tick_tock.q, u_counter.clk' in diagram
+        assert 'u_counter.overflow ── overflow ──▶ tick_tock.overflow, u_overflows.overflow' in diagram
+        assert 'en_n○ = ' in diagram and '──▷○── q_n' in diagram
+        assert 'Internals' not in diagram
+        console.execute_many('set rst_n 0\nset en_n 0\nrun 1\nset rst_n 1\nrun 11')
+        live = console.execute('hierarchy')
+        assert 'rst_n○ = 1 ──▶' in live
+        assert live.count('count = 00000001') == 2
+        console.execute('format hex')
+        assert 'count = 0x01' in console.execute('hierarchy')
+        assert 'Internals' in console.execute('hierarchy internals')
+        folded = console.execute('hierarchy fold u_counter')
+        assert '▸ u_counter' in folded and 'u_counter.overflow ── overflow' in folded

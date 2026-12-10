@@ -8,9 +8,12 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
+import uuid
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
+from datetime import datetime, timezone
 from .backend import NativeBackend, BackendError, SIMULATOR_EXECUTABLES, VHDL_BACKENDS
 from .wave import Trace
 from .triggers import is_trigger_signal, matching_edges
@@ -134,6 +137,11 @@ class Session:
         self._factory=backend_factory; self.timeout=timeout; self.backend=None
         self.journal=copy.deepcopy(_journal) if _journal is not None else []; self.cursor=Cursor(); self.trace=Trace(); self.audit=[]; self.warnings=[]; self.last_error=''; self.view={}
         self.provenance=provenance(self.project); self.saved_provenance=None
+        self.branch_dir = (self.root or Path.cwd()) / 'branches'
+        self.invocation = None
+        self._nav_back = []
+        self._nav_forward = []
+        self._tip_trace = None
         self._replace(self.project,self.files,_cursor or Cursor())
 
     @classmethod
@@ -149,6 +157,10 @@ class Session:
     def values(self): return {n:self.trace.value(n,self.time) for n in self.signals}
     @property
     def can_redo(self): return self.cursor.index<len(self.journal)
+
+    def record_audit(self, op, **details):
+        self.audit.append({'op': op, 'at': datetime.now(timezone.utc).isoformat(),
+                           'tick': self.time, **details})
 
     def _normalize(self,name,value):
         m=self.signals.get(name)
@@ -248,7 +260,7 @@ class Session:
         if c.offset:
             if c.index==len(self.journal) or self.journal[c.index]['op']!='run' or c.offset>=self.journal[c.index]['ticks']: raise ValueError('Invalid partial-run cursor')
 
-    def _replace(self,project,files,cursor):
+    def _simulate(self,project,files,cursor):
         self._validate_cursor(cursor)
         b=None
         try:
@@ -258,12 +270,18 @@ class Session:
         except BaseException as e:
             if b: b.close(graceful=False)
             self.last_error=str(e); raise
+        return b, tr, triggers, warnings
+
+    def _replace(self,project,files,cursor):
+        b, tr, triggers, warnings = self._simulate(project, files, cursor)
         old=self.backend; self.backend=b; self.trace=tr; self.cursor=cursor; self.warnings=warnings
         self.project=copy.deepcopy(project); self.files=dict(files); self.triggers=triggers
+        self.hierarchy = b.initial.get('hierarchy', [])
         if old: old.close()
 
     def _record(self,cmd):
         if self.backend is None: raise BackendError('Simulator unavailable; use replay to recover')
+        branch = self._archive_branch(cmd) if self.can_redo else None
         start = self.time
         try: r=self._apply(self.backend,self.trace,self.triggers,cmd,live=True)
         except BaseException as e:
@@ -274,10 +292,14 @@ class Session:
             raise
         if cmd['op'] == 'run' and self.time - start < cmd['ticks']:
             cmd = {**cmd, 'requested': cmd['ticks'], 'ticks': self.time - start}
-        if self.can_redo:
-            self.audit.append({'op':'branch','cursor':asdict(self.cursor),'discarded':copy.deepcopy(self.journal[self.cursor.index:])})
-        self.journal=self._prefix(self.cursor)+[copy.deepcopy(cmd)]; self.cursor=Cursor(len(self.journal)); self.audit.append(copy.deepcopy(cmd))
-        self.audit.extend({'op': 'trigger_hit', **event} for event in r.get('events', []))
+        if branch:
+            self._note_branch(branch, start)
+        self.journal = self._prefix(self.cursor) + [copy.deepcopy(cmd)]
+        self.cursor = Cursor(len(self.journal))
+        self.record_audit(cmd['op'], **{k:v for k,v in cmd.items() if k != 'op'})
+        for event in r.get('events', []):
+            self.record_audit('trigger_hit', **event)
+        self._reset_navigation()
         return r
 
     def set(self,name,value):
@@ -326,8 +348,28 @@ class Session:
     def get(self,name):
         if name not in self.signals: raise KeyError(name)
         return self.trace.value(name,self.time)
-    def seek(self,index,offset=0):
-        c=Cursor(index,offset); self._replace(self.project,self.files,c); self.audit.append({'op':'seek','cursor':asdict(c)}); return c
+    def _reset_navigation(self):
+        self._nav_back.clear()
+        self._nav_forward.clear()
+        self._tip_trace = None
+
+    def _move(self, cursor):
+        if cursor != self.cursor:
+            tip = self.trace if not self.can_redo else self._tip_trace
+            self._replace(self.project, self.files, cursor)
+            self._tip_trace = tip if self.can_redo else None
+        return cursor
+
+    def seek(self, index, offset=0):
+        cursor = Cursor(index, offset)
+        previous = self.cursor
+        self._move(cursor)
+        if cursor != previous:
+            self._nav_back.append(previous)
+            self._nav_forward.clear()
+        self.record_audit('seek', cursor=asdict(cursor), previous=asdict(previous))
+        return cursor
+
     def seek_time(self,tick):
         _count(tick,'time',True); elapsed=0; idx=0
         # Latest journal boundary at a given tick, including zero-time actions.
@@ -340,23 +382,69 @@ class Session:
             idx=i+1
         if tick!=elapsed: raise ValueError('Time beyond journal')
         return self.seek(idx)
-    def undo(self,steps=1):
-        _count(steps,'steps'); return self.seek(max(0,self.cursor.index-steps+(1 if self.cursor.offset else 0)))
-    def redo(self,steps=1):
-        _count(steps,'steps'); return self.seek(min(len(self.journal),self.cursor.index+steps))
+
+    def undo(self, steps=1):
+        _count(steps, 'steps')
+        target, back, forward = self.cursor, self._nav_back.copy(), self._nav_forward.copy()
+        for _ in range(steps):
+            if back:
+                forward.append(target)
+                target = back.pop()
+            else:
+                earlier = Cursor(max(0, target.index - (0 if target.offset else 1)))
+                if earlier == target:
+                    break
+                if forward:
+                    forward.append(target)
+                target = earlier
+        self._move(target)
+        self._nav_back, self._nav_forward = back, forward
+        self.record_audit('undo', cursor=asdict(target), steps=steps)
+        return target
+
+    def redo(self, steps=1):
+        _count(steps, 'steps')
+        target, back, forward = self.cursor, self._nav_back.copy(), self._nav_forward.copy()
+        for _ in range(steps):
+            if forward:
+                back.append(target)
+                target = forward.pop()
+            else:
+                later = Cursor(min(len(self.journal), target.index + 1))
+                if later == target:
+                    break
+                back.clear()
+                target = later
+        self._move(target)
+        self._nav_back, self._nav_forward = back, forward
+        self.record_audit('redo', cursor=asdict(target), steps=steps)
+        return target
+
     def rewind(self,ticks=1):
         _count(ticks); return self.seek_time(max(0,self.time-ticks))
+
     def replay(self,*,verify=True):
         expected=self.trace.as_dict(); self._replace(self.project,self.files,self.cursor)
-        equal=self.trace.as_dict()==expected; self.audit.append({'op':'replay','matched':equal})
+        equal=self.trace.as_dict()==expected; self.record_audit('replay', matched=equal)
         if verify and not equal: raise RuntimeError('Replay diverged from recorded waveform; see current trace and provenance')
         return equal
     def rebuild(self,root=None):
         root=Path(root) if root is not None else self.root
         if root is None: raise ValueError('Rebuild requires a project source directory')
-        files=self.project.snapshot(root); expected=self.trace.as_dict(); self._replace(self.project,files,self.cursor)
-        self.root=root; self.provenance=provenance(self.project); equal=self.trace.as_dict()==expected
-        self.audit.append({'op':'rebuild','hashes':fingerprint(files),'matched':equal}); return equal
+        files = self.project.snapshot(root)
+        expected = self.trace.as_dict()
+        branch = self._archive_branch({'op': 'rebuild', 'root': str(root)}) if self.can_redo and files != self.files else None
+        self._replace(self.project, files, self.cursor)
+        if branch:
+            self._note_branch(branch, self.time)
+            self.journal = self._prefix(self.cursor)
+            self.cursor = Cursor(len(self.journal))
+            self._reset_navigation()
+        self.root = root
+        self.provenance = provenance(self.project)
+        equal = self.trace.as_dict() == expected
+        self.record_audit('rebuild', hashes=fingerprint(files), matched=equal)
+        return equal
     def export(self,path,*,start=0,end=None,names=None):
         return self.trace.export(path,tick_ps=self.project.tick_ps,start=start,end=end,names=names)
     def export_native(self,path):
@@ -373,10 +461,40 @@ class Session:
             if tr.as_dict()!=self.trace.as_dict(): raise RuntimeError('Native-trace replay diverged from recorded samples')
             return b.export_native(path,project.backend,project.top)
         finally: b.close()
-    def save(self,path):
-        path=Path(path); meta={'format':FORMAT,'project':asdict(self.project),'hashes':fingerprint(self.files),'journal':self.journal,'cursor':asdict(self.cursor),'audit':self.audit,'trace':self.trace.as_dict(),'provenance':self.provenance,'view':self.view}
+    def _archive_branch(self, command):
+        tip_cursor = Cursor(len(self.journal))
+        tip_trace = self._tip_trace
+        if tip_trace is None:
+            backend, tip_trace, _, _ = self._simulate(self.project, self.files, tip_cursor)
+            backend.close()
+        now = datetime.now(timezone.utc)
+        fork = {'at': now.isoformat(), 'cursor': asdict(self.cursor), 'tick': self.time,
+                'command': command, 'tip_tick': tip_trace.end}
+        self.branch_dir.mkdir(parents=True, exist_ok=True)
+        stamp = now.strftime('%Y%m%dT%H%M%S.%fZ')
+        path = self.branch_dir / f'{stamp}-tick-{self.time}-{uuid.uuid4().hex[:8]}.rtlrun'
+        self._write_bundle(path, tip_cursor, tip_trace, branch=fork)
+        return path.resolve()
+
+    def _note_branch(self, path, tick):
+        self.record_audit('branch', cursor=asdict(self.cursor), path=str(path), tick=tick,
+                          discarded=copy.deepcopy(self.journal[self.cursor.index:]),
+                          comment=f'Previous run archived to {path}')
+
+    def save(self, path):
+        return self._write_bundle(
+            Path(path), self.cursor, self.trace,
+            navigation={'back': [asdict(c) for c in self._nav_back],
+                        'forward': [asdict(c) for c in self._nav_forward]},
+            tip_trace=self._tip_trace.as_dict() if self._tip_trace is not None else None,
+        )
+
+    def _write_bundle(self, path, cursor, trace, **details):
+        meta = {'format': FORMAT, 'project': asdict(self.project), 'hashes': fingerprint(self.files),
+                'journal': self.journal, 'cursor': asdict(cursor), 'audit': self.audit,
+                'trace': trace.as_dict(), 'provenance': self.provenance, 'view': self.view,
+                'invocation': self.invocation, **details}
         # Atomic replacement in destination directory.
-        import tempfile
         with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as tmp: temp=Path(tmp.name)
         try:
             with zipfile.ZipFile(temp,'w',compression=zipfile.ZIP_DEFLATED) as z:
@@ -385,6 +503,7 @@ class Session:
             os.replace(temp,path)
         finally: temp.unlink(missing_ok=True)
         return path
+
     @classmethod
     def restore(cls,path,*,verify=True,backend_factory=NativeBackend,timeout=120):
         with zipfile.ZipFile(path) as z:
@@ -395,6 +514,14 @@ class Session:
         s=cls(Project(**m['project']),files,backend_factory=backend_factory,timeout=timeout,_journal=m['journal'],_cursor=Cursor(**m['cursor']))
         try:
             s.audit=m.get('audit',[]); s.view=m.get('view',{}); s.saved_provenance=m['provenance']
+            s.invocation = m.get('invocation')
+            navigation = m.get('navigation', {})
+            s._nav_back = [Cursor(**c) for c in navigation.get('back', [])]
+            s._nav_forward = [Cursor(**c) for c in navigation.get('forward', [])]
+            for cursor in s._nav_back + s._nav_forward:
+                s._validate_cursor(cursor)
+            if m.get('tip_trace') is not None:
+                s._tip_trace = Trace.from_dict(m['tip_trace'])
             if verify and s.trace.as_dict()!=m['trace']: raise RuntimeError('Restored simulation differs from saved waveform')
             if s.provenance!=s.saved_provenance: s.warnings.append('Saved and current tool/environment provenance differ; check both before assuming reproducibility.')
             return s

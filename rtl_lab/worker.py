@@ -57,7 +57,7 @@ async def resident(dut):
     try:
         await ReadOnly()
         current=snapshot(); tick=0; pending={}; periodic={}
-        send({'ok':True,'token':spec['token'],'signals':signals,'values':current,'warnings':warnings,'time':tick})
+        send({'ok':True,'token':spec['token'],'signals':signals,'values':current,'warnings':warnings,'hierarchy':spec.get('hierarchy', []),'time':tick})
         while True:
             cmd=receive(); op=cmd['op']
             try:

@@ -59,7 +59,15 @@ def test_partial_seek_and_branch(session):
     s.run(10); assert s.get('count')==q
 
 def test_partial_undo(session):
-    stimulate(session); session.seek_time(8); session.undo(); assert session.time==5; assert session.cursor==Cursor(6)
+    stimulate(session)
+    session.seek_time(8)
+    session.seek_time(10)
+    session.undo()
+    assert session.time == 8 and session.cursor == Cursor(6, 3)
+    session.undo()
+    assert session.time == 25 and session.cursor == Cursor(7)
+    session.redo(2)
+    assert session.time == 10 and session.cursor == Cursor(6, 5)
 
 def test_pending_and_periodic_restore(session,tmp_path):
     s=session; stimulate(s); s.set('en',0); f=s.save(tmp_path/'run.rtlrun')
@@ -191,3 +199,46 @@ def test_vhdl_backend_selection(monkeypatch, tmp_path, installed, explicit, expe
     project, _ = Project.from_files(tmp_path / 'counter.vhdl', backend=explicit,
                                     environment={'PATH': '/simulators'})
     assert project.backend == expected
+
+
+
+def test_branch_archives_tip_and_logs_the_fork(session, tmp_path):
+    s = session
+    s.invocation = {'argv': ['load', 'counter.sv', '--top', 'counter'], 'cwd': str(tmp_path)}
+    c = Console(s)
+    c.execute('# baseline before navigation')
+    stimulate(s)
+    original = s.trace.as_dict()
+    c.execute('goto 8')
+    c.execute('view')
+    assert not s.branch_dir.exists()
+    reply = c.execute('set en 0')
+    archive, = s.branch_dir.glob('*.rtlrun')
+    assert str(archive) in reply and reply.startswith('# Previous run archived')
+    assert str(archive) in c.execute('logs')
+    with zipfile.ZipFile(archive) as bundle:
+        manifest = json.loads(bundle.read('run.json'))
+    assert manifest['invocation'] == s.invocation
+    assert manifest['branch']['tick'] == 8 and manifest['branch']['tip_tick'] == 25
+    assert manifest['branch']['command']['op'] == 'set'
+    assert any(e.get('comment') == 'baseline before navigation' and e.get('at')
+               for e in manifest['audit'])
+    assert any(e.get('text') == 'goto 8' and e['tick'] == 25 for e in manifest['audit'])
+    with Session.restore(archive, backend_factory=FakeBackend) as restored:
+        assert restored.time == 25 and restored.trace.as_dict() == original
+    assert s.time == 8 and not s.can_redo
+    c.execute('run 1')
+    assert list(s.branch_dir.glob('*.rtlrun')) == [archive]
+
+
+def test_failed_branch_archive_keeps_current_cursor_and_future(session, tmp_path):
+    stimulate(session)
+    session.seek_time(8)
+    blocked = tmp_path / 'not-a-directory'
+    blocked.write_text('keep')
+    session.branch_dir = blocked
+    with pytest.raises(FileExistsError):
+        session.set('en', 0)
+    assert session.time == 8 and session.can_redo
+    session.undo()
+    assert session.time == 25

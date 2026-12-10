@@ -6,7 +6,8 @@ import shutil
 import sys
 from pathlib import Path
 from dataclasses import asdict
-from .backend import SIMULATOR_EXECUTABLES
+from .backend import SIMULATOR_EXECUTABLES, VHDL_BACKENDS
+from .hierarchy import modules, render_hierarchy
 from .session import Session
 from .triggers import is_trigger_signal
 from .wave import Viewport, plain_text, formatted_text
@@ -27,7 +28,8 @@ HELP='''Simulation (time is in ticks; set stages a write until the next tick):
   trigger remove NAME             disable a trigger and keep its waveform marks
   continue                        finish the remaining ticks of a paused run
   history                         recorded state-changing commands and cursor
-  undo [N] | redo [N]              move by whole commands (restart + replay)
+  undo [N] | redo [N]              undo navigation or move by journal command
+  # COMMENT                        add a comment to the run log
   seek INDEX [OFFSET]              move to command boundary or inside a run
   goto TICK | back [TICKS]         move by simulation time
   replay                          replay current prefix and compare trace
@@ -38,6 +40,8 @@ HELP='''Simulation (time is in ticks; set stages a write until the next tick):
 Waveform view (no impact on simulated state):
   view                            show selected waveforms
   watch NAME [NAME ...] | watch all | watch ports
+  hierarchy [on|off|toggle|internals|fold INSTANCE]
+                                  show modules, ports, and direct connections
   speed 1|2|4|8                   horizontal scroll multiplier
   scroll left|right [N]           move N scroll increments
   zoom in|out                      zoom time; magnify individual ticks as needed
@@ -53,11 +57,11 @@ Waveform view (no impact on simulated state):
   export FILE.csv|json|vcd [START END [NAME ...]]
                                   default: selected interval and watched signals
   help | quit
-TUI keys: F2/F3 scroll, F4/F5 zoom, F6 cycle speed, F7 follow, F8 help, F9 colors, F10 ruler.
+TUI keys: F2/F3 scroll, F4/F5 zoom, F6 cycle speed, F7 follow, F8 help, F9 colors, F10 ruler, F11 hierarchy.
 Focus a waveform signal row and press Enter for signal actions.
 '''
 
-COMMANDS = 'signals set bits get run step periodic stop trigger continue history undo redo seek goto back replay rebuild save logs native view watch speed scroll zoom height format colors ruler grid tail select export help quit'.split()
+COMMANDS = 'signals set bits get run step periodic stop trigger continue history undo redo seek goto back replay rebuild save logs native view hierarchy watch speed scroll zoom height format colors ruler grid tail select export help quit'.split()
 
 class WaveLexer(Lexer):
     """Decorate a normal read-only prompt_toolkit buffer without inserting ANSI codes."""
@@ -88,9 +92,13 @@ class Console:
         self.v=Viewport(**{k:v for k,v in session.view.get('viewport',{}).items() if k in Viewport.__dataclass_fields__})
         self.watched=session.view.get('watched')
         self.selection=session.view.get('selection')
+        self.hierarchy_open = False
+        self.show_internals = session.view.get('hierarchy_internals', False)
+        self.collapsed_modules = set(session.view.get('collapsed_modules', []))
         self.last_pause = ''
     def persist_view(self):
-        self.s.view={'viewport':asdict(self.v),'watched':self.watched,'selection':self.selection}
+        self.s.view={'viewport':asdict(self.v),'watched':self.watched,'selection':self.selection,
+                     'hierarchy_internals':self.show_internals,'collapsed_modules':sorted(self.collapsed_modules)}
     def names(self):
         if self.watched is not None: return [n for n in self.watched if n in self.s.signals]
         return [n for n,m in self.s.signals.items() if m.get('visible')]
@@ -101,22 +109,64 @@ class Console:
         return self.v.render_lines(self.s.trace,names,self.s.project.tick_ps,row_signals=row_signals)
     def render(self,width=None):
         return plain_text(self.render_lines(width))
+    def hierarchy_modules(self):
+        return modules(self.s.project.top, self.s.hierarchy, self.s.signals,
+                       case_insensitive=self.s.project.backend in VHDL_BACKENDS)
+
+    def hierarchy_lines(self, row_modules=None):
+        def pin_value(name):
+            if self.s.signals[name].get('visible'):
+                return self.v.display_value(self.s.trace, name, self.s.time)
+            return None
+
+        return render_hierarchy(self.s.project.top, self.s.project.sources, self.hierarchy_modules(),
+                                self.collapsed_modules, self.show_internals, pin_value=pin_value,
+                                row_modules=row_modules)
+
+    def hierarchy_command(self, args):
+        if len(args) == 2 and args[0] == 'fold':
+            path = '' if args[1] == '.' else args[1]
+            if path not in self.hierarchy_modules():
+                raise KeyError(args[1])
+            self.collapsed_modules.symmetric_difference_update({path})
+            self.hierarchy_open = True
+        elif args in ([], ['on'], ['off'], ['toggle'], ['internals']):
+            if args == ['internals']:
+                self.show_internals = not self.show_internals
+            self.hierarchy_open = not self.hierarchy_open if args == ['toggle'] else args != ['off']
+        else:
+            raise ValueError('Use hierarchy [on|off|toggle|internals|fold INSTANCE]')
+        return plain_text(self.hierarchy_lines()) if self.hierarchy_open else self.render()
+
     def _n(self,args,i,default=None): return int(args[i]) if len(args)>i else default
     def execute_many(self,text):
         self.last_pause = ''
         results=[]
         for line in text.splitlines():
-            if not line.strip() or line.lstrip().startswith('#'): continue
+            if not line.strip(): continue
             result=self.execute(line)
             if result: results.append(result)
             if self.last_pause: break
         return '\n'.join(results)
-    def execute(self,line):
+    def execute(self, line):
         self.last_pause = ''
+        if line.lstrip().startswith('#'):
+            comment = line.lstrip()[1:].strip()
+            self.s.record_audit('comment', comment=comment)
+            return '# ' + comment
+        first = len(self.s.audit)
+        self.persist_view()
+        result = self._execute_command(line)
+        notes = ['# ' + item['comment'] for item in self.s.audit[first:] if item['op'] == 'branch']
+        if notes:
+            return '\n'.join([*notes, *([result] if result and not result.startswith('ticks ') else [])])
+        return result
+
+    def _execute_command(self,line):
         a=shlex.split(line)
         if not a: return ''
         cmd=a.pop(0).lower(); s=self.s
-        s.audit.append({'op':'user_command','text':line})
+        s.record_audit('user_command', text=line, cursor=asdict(s.cursor))
         counts={k:(0,0) for k in ('signals','history','replay','logs','view','tail','help','quit','exit','continue')}
         counts.update({k:(1,1) for k in ('get','stop','goto','save','native','speed','zoom','colors','color','ruler')})
         counts.update({k:(0,1) for k in ('run','step','undo','redo','back','rebuild')})
@@ -156,9 +206,14 @@ class Console:
             self.v.tail(s.time); return self.render()
         if cmd=='replay': return 'Replay matched' if s.replay() else 'Replay differed'
         if cmd=='rebuild': return 'Rebuilt: trace matched' if s.rebuild(a[0] if a else None) else 'Rebuilt: trace changed'
-        if cmd=='logs': return s.backend.logs() if s.backend else s.last_error
+        if cmd=='logs':
+            notes = [f"# {entry['comment']}" for entry in s.audit if 'comment' in entry]
+            output = s.backend.logs() if s.backend else s.last_error
+            return '\n'.join([*notes, output])
         if cmd=='native': return f'Exported {s.export_native(a[0])}'
         if cmd=='save': self.persist_view(); return f'Saved {s.save(a[0])}'
+        if cmd == 'hierarchy':
+            return self.hierarchy_command(a)
         if cmd=='watch':
             if a==['all']: self.watched=None
             elif a==['ports']: self.watched=[n for n,m in s.signals.items() if m.get('direction') in ('input','output','inout')]
@@ -264,8 +319,9 @@ def repl(console):
 def tui(console):
     """Use prompt_toolkit's real editable buffer, history, paste and scrolling."""
     from prompt_toolkit.application import Application
-    from prompt_toolkit.layout import ConditionalContainer, Float, FloatContainer, Layout, HSplit, Window
+    from prompt_toolkit.layout import ConditionalContainer, Float, FloatContainer, Layout, HSplit, VSplit, Window
     from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.layout.dimension import Dimension
     from prompt_toolkit.widgets import Frame, TextArea
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.history import InMemoryHistory
@@ -280,6 +336,20 @@ def tui(console):
     entry=TextArea(height=1,prompt='rtl> ',multiline=False,history=InMemoryHistory(),completer=WordCompleter(COMMANDS+list(console.s.signals)))
     status={'busy':False,'last_width':0}
     row_signals = []
+    row_modules = []
+    hierarchy_lexer = WaveLexer()
+    showing_hierarchy = Condition(lambda: console.hierarchy_open)
+    side_by_side = Condition(lambda: console.hierarchy_open and status['last_width'] >= 120)
+    showing_wave = ~showing_hierarchy | side_by_side
+
+    def hierarchy_width():
+        width = status['last_width']
+        return max(1, (width - 1) // 2 if side_by_side() else width)
+
+    hierarchy = TextArea(text='', read_only=True, scrollbar=True, wrap_lines=False,
+                         width=lambda: Dimension.exact(hierarchy_width()),
+                         lexer=hierarchy_lexer)
+    was_showing_hierarchy = False
     menu_name = None
     menu_index = 0
     menu_options = []
@@ -312,8 +382,15 @@ def tui(console):
     def close_menu():
         nonlocal menu_name, action_command
         menu_name = action_command = None
-        app.layout.focus(wave)
+        app.layout.focus(wave if showing_wave() else hierarchy)
         app.invalidate()
+
+    @bindings.add('enter', filter=has_focus(hierarchy), eager=True)
+    def fold_module(event):
+        if not status['busy']:
+            row = hierarchy.buffer.document.cursor_position_row
+            if row < len(row_modules) and row_modules[row] is not None:
+                dispatch(shlex.join(['hierarchy', 'fold', row_modules[row][1] or '.']))
 
     @bindings.add('enter', filter=has_focus(wave), eager=True)
     def open_menu(event):
@@ -357,6 +434,7 @@ def tui(console):
         height = len(menu_options) + 3
         terminal_height = event.app.output.get_size().rows
         menu_float.top = min(below, max(0, terminal_height - height))
+        menu_float.left = hierarchy_width() + 1 if side_by_side() else 0
         event.app.layout.focus(menu_control)
 
     @bindings.add('up', filter=choosing)
@@ -410,30 +488,51 @@ def tui(console):
     def dismiss_pause(event):
         nonlocal pause_message
         pause_message = ''
-        event.app.layout.focus(previous_focus)
+        focus = previous_focus
+        if focus == wave.control and not showing_wave():
+            focus = hierarchy.control
+        elif focus == hierarchy.control and not showing_hierarchy():
+            focus = wave.control
+        event.app.layout.focus(focus)
 
     def put(area,text,append=False):
         full=area.text+'\n'+text if append else text
         # No custom text input implementation; prompt_toolkit owns cursor and buffer.
         area.buffer.set_document(Document(full,len(full) if append else 0),bypass_readonly=True)
     def header():
-        return f' RTL LAB | {console.s.project.top} | {"working..." if status["busy"] else "ready"} | F2/F3 pan F4/F5 zoom F6 speed F7 tail F8 help F9 colors F10 ruler Enter actions Ctrl-W focus Ctrl-Q quit '
-    def refresh():
-        width=app.output.get_size().columns
-        status['last_width']=width
-        old=wave.buffer.document
+        return f' RTL LAB | {console.s.project.top} | {"working..." if status["busy"] else "ready"} | F11 hierarchy Ctrl-W focus F8 help F2/F3 pan F4/F5 zoom F6 speed F7 tail F9 colors F10 ruler Ctrl-Q quit '
+    def refresh_pane(area, lexer, rows, render):
+        old = area.buffer.document
         old_row = old.cursor_position_row
-        name = row_signals[old_row] if row_signals else None
-        offset = old_row - row_signals.index(name) if name is not None else 0
-        text=wave_lexer.update(console.render_lines(max(1,width-1), row_signals=row_signals))
-        doc=Document(text)
-        row = min(old_row, doc.line_count-1)
-        if name is not None and name in row_signals:
-            first = row_signals.index(name)
-            last = len(row_signals) - 1 - row_signals[::-1].index(name)
+        name = rows[old_row] if old_row < len(rows) else None
+        offset = old_row - rows.index(name) if name is not None else 0
+        text = lexer.update(render())
+        doc = Document(text)
+        row = min(old_row, doc.line_count - 1)
+        if name is not None and name in rows:
+            first = rows.index(name)
+            last = len(rows) - 1 - rows[::-1].index(name)
             row = min(first + offset, last)
-        cursor=doc.translate_row_col_to_index(row,old.cursor_position_col)
-        wave.buffer.set_document(Document(text,cursor),bypass_readonly=True)
+        cursor = doc.translate_row_col_to_index(row, old.cursor_position_col)
+        area.buffer.set_document(Document(text, cursor), bypass_readonly=True)
+
+    def refresh():
+        nonlocal was_showing_hierarchy
+        width = app.output.get_size().columns
+        status['last_width'] = width
+        if menu_name is not None:
+            menu_float.left = hierarchy_width() + 1 if side_by_side() else 0
+        if showing_hierarchy():
+            refresh_pane(hierarchy, hierarchy_lexer, row_modules, lambda: console.hierarchy_lines(row_modules))
+        if showing_wave():
+            wave_width = width - hierarchy_width() - 1 if side_by_side() else width
+            refresh_pane(wave, wave_lexer, row_signals,
+                         lambda: console.render_lines(max(1, wave_width - 1), row_signals=row_signals))
+        if app.layout.has_focus(wave) and (not showing_wave() or showing_hierarchy() and not was_showing_hierarchy):
+            app.layout.focus(hierarchy)
+        elif app.layout.has_focus(hierarchy) and not showing_hierarchy():
+            app.layout.focus(wave)
+        was_showing_hierarchy = showing_hierarchy()
         app.invalidate()
     def resize(app):
         if not status['busy'] and app.output.get_size().columns!=status['last_width']: refresh()
@@ -448,7 +547,7 @@ def tui(console):
             def done():
                 nonlocal pause_message, previous_focus
                 status['busy']=False
-                if out and not out.startswith('ticks '):
+                if out and not out.startswith(('ticks ', 'Design hierarchy  |')):
                     put(log,out,True)
                 elif console.last_pause:
                     put(log,console.last_pause,True)
@@ -463,7 +562,7 @@ def tui(console):
         if status['busy']: return True
         dispatch(buf.text); return False
     entry.buffer.accept_handler=accept
-    for key,line in [('f2','scroll left'),('f3','scroll right'),('f4','zoom in'),('f5','zoom out'),('f7','tail'),('f8','help'),('f9','colors toggle'),('f10','ruler toggle')]:
+    for key,line in [('f2','scroll left'),('f3','scroll right'),('f4','zoom in'),('f5','zoom out'),('f7','tail'),('f8','help'),('f9','colors toggle'),('f10','ruler toggle'),('f11','hierarchy toggle')]:
         def bind(key,line):
             @bindings.add(key)
             def handler(event): dispatch(line)
@@ -477,7 +576,12 @@ def tui(console):
     @bindings.add('c-q')
     def quit_app(event):
         if not status['busy']: event.app.exit()
-    panes = HSplit([Window(FormattedTextControl(header),height=1),wave,Window(height=1,char='─'),log,entry])
+    content = VSplit([
+        ConditionalContainer(hierarchy, filter=showing_hierarchy),
+        ConditionalContainer(Window(width=1, char='│'), filter=side_by_side),
+        ConditionalContainer(wave, filter=showing_wave),
+    ])
+    panes = HSplit([Window(FormattedTextControl(header),height=1),content,Window(height=1,char='─'),log,entry])
     menu_float = Float(popup, width=43, left=0, top=0)
     root = FloatContainer(panes, [menu_float, Float(pause_popup, width=56)])
     layout=Layout(root,focused_element=entry)
@@ -527,11 +631,16 @@ def main(argv=None):
             s=Session.load(a.sources,root=a.root,top=a.top,backend=a.backend,tick_ps=a.tick_ps,seed=a.seed,includes=a.include,assets=a.asset,defines=_pairs(a.define),parameters=_pairs(a.parameter),directions=_pairs(a.direction),environment=env,build_args=a.build_arg,test_args=a.test_arg,plusargs=a.plusarg,timeout=a.timeout)
         else: s=Session.restore(a.file,verify=not a.allow_divergence,timeout=a.timeout)
         with s:
+            invocation = {'argv': list(sys.argv[1:] if argv is None else argv), 'cwd': str(Path.cwd())}
+            if s.invocation is None:
+                s.invocation = invocation
+            s.record_audit('invocation', **invocation)
+            s.branch_dir = Path.cwd() / 'branches'
             console=Console(s)
             for w in s.warnings: print('Warning: '+w,file=sys.stderr)
             if a.script:
                 for line in a.script.read_text().splitlines():
-                    if not line.strip() or line.lstrip().startswith('#'): continue
+                    if not line.strip(): continue
                     try:
                         out=console.execute_many(line)
                         if out: print(out)

@@ -25,7 +25,7 @@ def main():
     include_dirs=list(dict.fromkeys([root/p for p in spec['includes']]+([p.parent for p in sources] if not vhdl else [])))
     metadata_spec = {**spec, 'build_args':args}
     if backend != 'nvc':
-        metadata, warning = discover(metadata_spec, sources, include_dirs, build)
+        metadata, warning, design = discover(metadata_spec, sources, include_dirs, build, source_root=root)
     os.environ['GUI']='0'; os.environ['WAVES']='1' if spec['native_waves'] else '0'
     # Runner constructs PYTHONPATH from sys.path; include the package explicitly.
     sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
@@ -33,8 +33,8 @@ def main():
                  includes=include_dirs,defines=spec['defines'],parameters=spec['parameters'],
                  build_args=args,timescale=('1ns','1ps') if not vhdl else None,waves=spec['native_waves'])
     if backend == 'nvc':
-        metadata, warning = discover(metadata_spec, sources, include_dirs, build, library=runner.hdl_library)
-    cfg['worker'].update(metadata=metadata,metadata_warning=warning)
+        metadata, warning, design = discover(metadata_spec, sources, include_dirs, build, source_root=root, library=runner.hdl_library)
+    cfg['worker'].update(metadata=metadata,metadata_warning=warning, hierarchy=design)
     os.environ['RTL_LAB_WORKER_SPEC']=json.dumps(cfg['worker'])
     runner.test(hdl_toplevel=spec['top'],hdl_toplevel_lang='vhdl' if vhdl else 'verilog',
                 test_module='rtl_lab.worker',seed=spec['seed'],test_args=test_args,plusargs=spec['plusargs'],

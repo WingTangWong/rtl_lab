@@ -1,8 +1,15 @@
-# RTL Lab 0.1.3
+# RTL Lab 0.1.4
 
 A Python-first interactive HDL laboratory: **one library, a command shell, and a terminal waveform workbench.** No custom HDL interpreter, generated DPI wrappers, C++ bindings, or line editor.
 
 **Status:** Early-stage workbench for learning RTL and debugging small designs. Try Icarus first on macOS.
+
+## What's new in 0.1.4
+
+- **Reversible navigation.** Undo and redo can reverse a `goto`, `seek`, or `back`, including moves into the middle of a recorded run.
+- **Automatic branch archives.** Changing a run from an earlier point preserves the previous run as a timestamped `.rtlrun` under `branches/`. The archive includes source files, launch arguments, the command history, and the fork point. The current run logs the archive path, and `# comment` adds a timestamped note.
+- **Live hierarchy and waveform.** F11 opens foldable module boxes with source filenames, directional connections, and current pin values. The waveform appears alongside the hierarchy at 120 columns or wider.
+- **Multi-file examples.** [Tick Tock](examples/tick_tock/README.md) demonstrates a clock, an 8-bit counter, and an overflow counter in both SystemVerilog and VHDL.
 
 ## What's new in 0.1.3
 
@@ -83,8 +90,8 @@ The counter should be `0100` at tick 50 (four enabled rising edges). `next_count
 
 ```text
 history              # zero-based command indices and active cursor
-undo                 # go back one journal command
-redo                 # go forward one journal command
+undo                 # undo the most recent navigation, or go back one journal command
+redo                 # redo the navigation, or go forward one journal command
 back 7               # rewind seven ticks, even inside a prior run
 seek 6 7             # six whole commands, then seven ticks of command 6
 seek 6               # exact boundary after six commands
@@ -93,7 +100,9 @@ replay               # rerun current prefix and compare the complete sampled tra
 rebuild              # reread source files and replay; report whether trace matches
 ```
 
-Undo and redo are not inverse arithmetic or signal-value restoration. The controller starts a fresh simulation and replays the exact active command prefix. A cursor `(index, offset)` can point into a `run` command. Issuing a new state-changing command at an earlier cursor creates a branch, dropping the redo tail from the active journal while retaining its command list in the audit log. Whole-command undo is useful for zero-time changes to pending stimulus. Time-based seek selects the latest applicable zero-time commands at the requested tick.
+The controller starts a fresh simulation and replays the exact active command prefix. A cursor `(index, offset)` can point into a `run` command. After `goto`, `seek`, or `back`, `undo` returns to the earlier cursor position, even if it was inside a run. `redo` can reapply that navigation. Without pending navigation, `undo` and `redo` step by journal command. This includes zero-time changes to staged stimulus. Time-based seek selects the latest applicable zero-time commands at the requested tick.
+
+When you issue a state-changing command at an earlier cursor, RTL Lab saves the previous run through the end of its journal before applying the change. The CLI writes a timestamped `.rtlrun` under `branches/` in the directory where it was launched. The archive includes the original source snapshot, waveform, command-line arguments, timestamps, comments, and fork position. The new run prints a comment with the archive path. Enter `# your note` to add your own timestamped comment, or use `logs` to see the notes again. Open an archived branch with `rtl-lab restore branches/<file>.rtlrun --tui`.
 
 Successful replay restores registers, pending HDL events, staged writes and clock phase through re-execution. A failed rebuild leaves the prior live simulator untouched. An interrupted native command invalidates that worker; `replay` reconstructs the last committed state. Each restart currently rebuilds the native model; a content-addressed compile cache is a later optimization.
 
@@ -126,7 +135,13 @@ export counter-slice.json 10 40 clk count
 export counter-slice.vcd 10 40 clk count
 ```
 
-TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 toggle colors, F10 toggle ruler, Ctrl-W focus panes, Ctrl-Q quit.
+TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 toggle colors, F10 toggle ruler, F11 design hierarchy, Ctrl-W focus panes, Ctrl-Q quit.
+
+### Design hierarchy
+
+Enter `hierarchy` or press **F11** in the TUI to show or hide the hierarchy. At 120 columns or wider, the waveform stays visible on the right. Use Ctrl-W to move between panes. On narrower terminals, the hierarchy uses the full width. With the hierarchy pane focused, place the cursor on a module and press **Enter** to fold or unfold it. The command equivalent is `hierarchy fold u_clock`, with `.` selecting the top. Use `hierarchy internals` to show or hide internal signals beneath each box.
+
+Inputs appear on the left and outputs on the right, with current values at the active simulation cursor. Buses show binary by default and follow the same `format` settings as the waveform. The connection list shows the direction of direct nets between named ports. The view marks the `_n` active-low naming convention with a bubble and shows simple inverters and explicit SystemVerilog pull primitives when compiler metadata identifies them. Direct connection details come from PySlang for SystemVerilog and from NVC for supported VHDL entity port maps. For other cases the view shows the hierarchy and ports available from the simulator.
 
 ### Waveform display settings
 
@@ -277,7 +292,8 @@ rtl_lab/
 ├── backend.py     # isolated runner process, socket protocol, full diagnostics
 ├── launch.py      # standard Cocotb runner, simulator flags, source metadata
 ├── worker.py      # resident Cocotb coroutine, handles, drives, timing
-├── metadata.py    # static port discovery via PySlang, GHDL, or NVC
+├── metadata.py    # static ports and compiler-reported connections
+├── hierarchy.py   # terminal module boxes and net connections
 ├── wave.py        # sparse trace, viewport, CSV/JSON/VCD slice exports
 └── cli.py         # standard prompt-toolkit REPL and TUI
 ```
@@ -307,7 +323,7 @@ python -m pytest -q
 python -m pytest -q tests/test_native.py
 ```
 
-Core tests cover replay, rollback, branching, bundle restore, waveform display, and trigger state. The 0.1.3 suite passed 29 tests on macOS, including native counter tests with Icarus, Verilator, and NVC. The GHDL case was skipped because GHDL was unavailable. A live Icarus TUI smoke test exercised the signal menu, ruler and grid, and trigger popup, clearing, and resume.
+Core tests cover replay, navigation, branch archives, bundle restore, waveform display, and trigger state. The 0.1.4 suite passed 33 tests on macOS, including native tests with Icarus, Verilator, and NVC. The GHDL case was skipped because GHDL was unavailable. Live Icarus TUI checks exercised navigation undo and redo, branch logging, module folding, live pin updates, and resizing the side-by-side view.
 
 The deliberately conservative initial implementation samples every signal every tick. This is appropriate for educational designs but not optimized for large designs or millisecond runs at picosecond precision. Undo currently restarts and recompiles rather than using simulator-specific native checkpoints. Native backends, parser coverage, TUI focus behavior, and raw trace output must be exercised on the target host before calling this production ready.
 
