@@ -1,8 +1,12 @@
-# RTL Lab 0.1.5
+# RTL Lab 0.1.6
 
 A Python-first interactive HDL laboratory: **one library, a command shell, and a terminal waveform workbench.** No custom HDL interpreter, generated DPI wrappers, C++ bindings, or line editor.
 
 **Status:** Early-stage workbench for learning RTL and debugging small designs. Try Icarus first on macOS.
+
+## What's new in 0.1.6
+
+- **Top-level waveform view.** `watch visible` toggles a view of all available top-level ports, hiding internal signals and child-instance ports. `watch visible off` restores the previous watch list. Run bundles preserve the view setting.
 
 ## What's new in 0.1.5
 
@@ -119,6 +123,7 @@ Successful replay restores registers, pending HDL events, staged writes and cloc
 ```text
 watch all
 watch ports
+watch visible
 watch clk count
 speed 1
 speed 2
@@ -142,6 +147,16 @@ export counter-slice.csv
 export counter-slice.json 10 40 clk count
 export counter-slice.vcd 10 40 clk count
 ```
+
+`watch visible` toggles a view of all available top-level inputs, outputs, and inouts. In the Tick Tock example, use these commands to switch between a single signal and the top-level ports:
+
+```text
+watch q
+watch visible on
+watch visible off
+```
+
+With the view on, the waveform shows `q`, `q_n`, `rst_n`, `en_n`, `count`, `overflow`, and `overflow_count`. Turning it off restores the previous selection of just `q`. Use `watch all` to return to the default waveform selection.
 
 TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 toggle colors, F10 toggle ruler, F11 design hierarchy, F12 expand or restore the log, Ctrl-W focus panes, Ctrl-Q quit.
 
@@ -406,7 +421,7 @@ python -m pytest -q
 python -m pytest -q tests/test_native.py
 ```
 
-Core tests cover replay, navigation, branch archives, waveform display, triggers, startup scripts, and scheduled stimulus. The 0.1.5 suite passed 49 tests on macOS, including native tests with Icarus, Verilator, and NVC. The GHDL case was skipped because GHDL was unavailable. Native random-stimulus tests verify bus values and replay with Icarus and NVC.
+Core tests cover replay, navigation, branch archives, waveform display, triggers, startup scripts, and scheduled stimulus. The 0.1.6 suite passed 50 tests on macOS, including native tests with Icarus, Verilator, and NVC. The GHDL case was skipped because GHDL was unavailable. Native random-stimulus tests verify bus values and replay with Icarus and NVC.
 
 The deliberately conservative initial implementation samples every signal every tick. This is appropriate for educational designs but not optimized for large designs or millisecond runs at picosecond precision. Undo currently restarts and recompiles rather than using simulator-specific native checkpoints. Native backends, parser coverage, TUI focus behavior, and raw trace output must be exercised on the target host before calling this production ready.
 

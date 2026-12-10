@@ -209,3 +209,32 @@ def test_waveform_bus_labels_align_at_shared_transitions():
     assert short.index('0001') == long.index('10001') + 1
     assert offset.index('0011') == 12  # Starts at a different tick and stays centered.
     assert rows[6][5] == (BUS + ' bg:#344053', '0')  # The ruler background survives.
+
+
+def test_watch_visible_shows_all_available_top_level_ports(session, tmp_path, capsys):
+    session.signals['unavailable_port'] = {'width': 1, 'kind': 'logic',
+                                           'visible': False, 'direction': 'output'}
+    session.signals['u_child.q'] = {'width': 1, 'kind': 'logic',
+                                  'visible': True, 'direction': 'output'}
+    console = Console(session)
+    console.execute('watch visible')
+    assert console.names() == ['clk', 'rst', 'en', 'count']
+    console.execute('watch all')
+    assert {'next_count', 'u_child.q'} <= set(console.names())
+
+    console.execute('watch count')
+    console.execute('watch visible')
+    assert console.names() == ['clk', 'rst', 'en', 'count']
+
+    path = tmp_path / 'visible.rtlrun'
+    console.execute(f'save {path}')
+    assert main(['view', str(path)]) == 0
+    output = capsys.readouterr().out
+    assert all(name in output for name in ('clk', 'rst', 'en', 'count'))
+    assert all(name not in output for name in ('next_count', 'u_child.q', 'unavailable_port'))
+
+    console.execute('watch visible off')
+    assert console.names() == ['count']
+    console.execute('watch visible')
+    console.execute('watch u_child.q')
+    assert console.names() == ['u_child.q']

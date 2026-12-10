@@ -38,11 +38,17 @@ def print_wave(lines):
     else:
         print(plain_text(lines))
 
+def visible_ports(signals):
+    return [name for name, meta in signals.items() if '.' not in name and meta.get('visible')
+            and meta.get('direction') in ('input', 'output', 'inout')]
+
+
 class Console:
     def __init__(self, session):
         self.s=session
         self.v=Viewport(**{k:v for k,v in session.view.get('viewport',{}).items() if k in Viewport.__dataclass_fields__})
         self.watched=session.view.get('watched')
+        self.visible_only = session.view.get('visible_only', False)
         self.selection=session.view.get('selection')
         self.hierarchy_open = False
         self.log_maximized = False
@@ -54,10 +60,14 @@ class Console:
     def persist_view(self):
         self.s.view={'viewport':asdict(self.v),'watched':self.watched,'selection':self.selection,
                      'hierarchy_internals':self.show_internals,'collapsed_modules':sorted(self.collapsed_modules),
-                     'runout':self.runout}
+                     'runout':self.runout,'visible_only':self.visible_only}
     def names(self):
-        if self.watched is not None: return [n for n in self.watched if n in self.s.signals]
-        return [n for n,m in self.s.signals.items() if m.get('visible')]
+        signals = self.s.signals
+        if self.visible_only:
+            return visible_ports(signals)
+        if self.watched is not None:
+            return [name for name in self.watched if name in signals]
+        return [name for name, meta in signals.items() if meta.get('visible')]
     def render_lines(self,width=None,*,row_signals=None):
         width=width or shutil.get_terminal_size((100,30)).columns
         names=self.names()
@@ -209,12 +219,19 @@ class Console:
         if cmd == 'hierarchy':
             return self.hierarchy_command(a)
         if cmd=='watch':
-            if a==['all']: self.watched=None
-            elif a==['ports']: self.watched=[n for n,m in s.signals.items() if m.get('direction') in ('input','output','inout')]
+            if a == ['all']:
+                self.watched = None
+                self.visible_only = False
+            elif a in (['visible'], ['visible', 'toggle'], ['visible', 'on'], ['visible', 'off']):
+                self.visible_only = not self.visible_only if a[-1] in ('visible', 'toggle') else a[-1] == 'on'
+            elif a==['ports']:
+                self.watched=[n for n,m in s.signals.items() if m.get('direction') in ('input','output','inout')]
+                self.visible_only = False
             else:
                 for n in a:
                     if n not in s.signals: raise KeyError(n)
                 self.watched=a
+                self.visible_only = False
             return self.render()
         if cmd=='view': return self.render()
         if cmd=='speed':
@@ -700,6 +717,8 @@ def main(argv=None):
                 v=Viewport(**options)
                 names=a.signals if a.signals is not None else view_state.get('watched')
                 names=list(trace.signals) if names is None else names
+                if a.signals is None and view_state.get('visible_only'):
+                    names = visible_ports(trace.signals)
                 if a.columns is None: v.fit_width(trace,names,shutil.get_terminal_size((100,30)).columns)
                 print_wave(v.render_lines(trace,names,tick_ps))
             else: trace.export(a.output,tick_ps=tick_ps,start=a.start,end=a.end,names=a.signals)

@@ -37,7 +37,7 @@ Simulation (time is in ticks; set stages a write until the next tick):
   native FILE.fst|vcd|ghw         replay and export raw simulator waveform
 Waveform view (no impact on simulated state):
   view                            show selected waveforms
-  watch NAME [NAME ...] | watch all | watch ports
+  watch NAME [NAME ...] | watch all | watch ports | watch visible [on|off|toggle]
   hierarchy [on|off|toggle|internals|fold INSTANCE]
                                   show modules, ports, and direct connections
   speed 1|2|4|8                   horizontal scroll multiplier
@@ -82,6 +82,7 @@ In the REPL or TUI
   Enter 'help script' for startup behavior and 'help COMMAND' for examples.
   Enter 'help run until' for bounded runs or 'help set event' for scheduled
   input changes. See 'help random' for seeded random sources and weights.
+  Enter 'help watch' to switch between a custom signal list and top-level ports.
   Press F12 in the TUI to expand or restore the command and log area."""
 
 # Each entry supplies usage, behavior, and at least one runnable example.
@@ -165,8 +166,8 @@ TOPICS = {
              'watch clk count', 'view'),
     'hierarchy': ('hierarchy [on|off|toggle|internals|fold INSTANCE]', 'Show module boxes, current pin values, and direct connections when available. F11 toggles the TUI view.',
                   'hierarchy', 'hierarchy fold u_counter', 'hierarchy internals'),
-    'watch': ('watch NAME [NAME ...] | watch all | watch ports', 'Choose which signals appear in the waveform. Use trigger to define an edge watch for run until.',
-              'watch clk u_counter.count', 'watch ports'),
+    'watch': ('watch NAME [NAME ...] | watch all | watch ports | watch visible [on|off|toggle]', 'Choose which signals appear in the waveform. Watch visible shows all available top-level inputs, outputs, and inouts while hiding internal signals and child-instance ports. Without an argument, it toggles that view. Watch visible off restores the prior selection. Watch all resets the selection and turns the filter off. Use trigger to define an edge watch for run until.',
+              'watch q', 'watch visible on', 'watch visible off', 'watch all'),
     'speed': ('speed 1|2|4|8', 'Set the horizontal scroll multiplier. F6 cycles the choices in the TUI.',
               'speed 4', 'scroll left 2'),
     'scroll': ('scroll left|right [N]', 'Move the waveform viewport by N scroll increments. Use tail to follow the latest tick again.',
