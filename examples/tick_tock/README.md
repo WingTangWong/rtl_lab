@@ -1,5 +1,7 @@
 # Tick Tock
 
+[Main README](../../README.md) · [CLI Guide](../../documents/cli.md) · [Python API](../../documents/python.md) · [Simulation Workflows](../../documents/simulation.md) · [Waveforms and Hierarchy](../../documents/waveforms.md) · [Architecture and Validation](../../documents/architecture.md) · [Changelog](../../documents/changelog.md) · **Tick Tock Example**
+
 This example has the same four modules in VHDL and SystemVerilog. Load one set of source files at a time.
 
 | File stem | Role |
