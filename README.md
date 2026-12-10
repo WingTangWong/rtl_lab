@@ -2,6 +2,8 @@
 
 A Python-first interactive HDL laboratory: **one library, a command shell, and a terminal waveform workbench.** No custom HDL interpreter, generated DPI wrappers, C++ bindings, or line editor.
 
+![RTL Lab terminal showing Tick Tock waveforms, the tick ruler, and the command log](screenshots/rtl-lab_screenshot_001.png)
+
 **Status:** Early-stage workbench for learning RTL and debugging small designs. Try Icarus first on macOS.
 
 ## What's new in 0.1.6
