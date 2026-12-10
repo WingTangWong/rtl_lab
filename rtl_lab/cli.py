@@ -8,60 +8,12 @@ from pathlib import Path
 from dataclasses import asdict
 from .backend import SIMULATOR_EXECUTABLES, VHDL_BACKENDS
 from .hierarchy import modules, render_hierarchy
-from .session import Session
+from .cli_help import COMMANDS, STARTUP_HELP, command_help
+from .session import DEFAULT_RUNOUT, Session
 from .triggers import is_trigger_signal
 from .wave import Viewport, plain_text, formatted_text
 from prompt_toolkit.lexers import Lexer
 
-HELP='''Simulation (time is in ticks; set stages a write until the next tick):
-  signals                         list ports, internals and unavailable declarations
-  set NAME VALUE                  decimal, 0b binary, 0x hexadecimal, or X/Z logic
-  bits NAME BITSTRING              explicit raw bit string
-  get NAME                        current settled value
-  run TICKS | step [TICKS]         advance simulation
-  periodic NAME HALF [LOW HIGH]   drive low on next tick; toggle every HALF ticks
-  stop NAME                       cancel periodic driver and pending write
-  trigger add SIGNAL rise|fall|both log|pause [NAME]
-  trigger status [NAME]           show trigger rules and which have fired
-  trigger history [NAME]          show recorded trigger events
-  trigger clear NAME              clear triggered status and keep waveform marks
-  trigger remove NAME             disable a trigger and keep its waveform marks
-  continue                        finish the remaining ticks of a paused run
-  history                         recorded state-changing commands and cursor
-  undo [N] | redo [N]              undo navigation or move by journal command
-  # COMMENT                        add a comment to the run log
-  seek INDEX [OFFSET]              move to command boundary or inside a run
-  goto TICK | back [TICKS]         move by simulation time
-  replay                          replay current prefix and compare trace
-  rebuild [ROOT]                  reread source files and replay; report match
-  save FILE.rtlrun                 portable run archive (sources + journal + trace)
-  logs                            complete simulator/build logs
-  native FILE.fst|vcd|ghw         replay and export raw simulator waveform
-Waveform view (no impact on simulated state):
-  view                            show selected waveforms
-  watch NAME [NAME ...] | watch all | watch ports
-  hierarchy [on|off|toggle|internals|fold INSTANCE]
-                                  show modules, ports, and direct connections
-  speed 1|2|4|8                   horizontal scroll multiplier
-  scroll left|right [N]           move N scroll increments
-  zoom in|out                      zoom time; magnify individual ticks as needed
-  height N                         default waveform row height (1..8)
-  height NAME N|default            override/reset a single signal row height
-  format bin|hex|dec|signed|oct     default multi-bit value display format
-  format NAME FORMAT|default      override/reset format for a single signal
-  colors on|off|toggle             toggle waveform colors
-  ruler on|off|toggle              show or hide the tick ruler and grid
-  grid major|minor AUTO|OFF|TICKS   set a grid interval independently
-  tail                             follow latest time
-  select START END                mark inclusive time slice (ticks)
-  export FILE.csv|json|vcd [START END [NAME ...]]
-                                  default: selected interval and watched signals
-  help | quit
-TUI keys: F2/F3 scroll, F4/F5 zoom, F6 cycle speed, F7 follow, F8 help, F9 colors, F10 ruler, F11 hierarchy.
-Focus a waveform signal row and press Enter for signal actions.
-'''
-
-COMMANDS = 'signals set bits get run step periodic stop trigger continue history undo redo seek goto back replay rebuild save logs native view hierarchy watch speed scroll zoom height format colors ruler grid tail select export help quit'.split()
 
 class WaveLexer(Lexer):
     """Decorate a normal read-only prompt_toolkit buffer without inserting ANSI codes."""
@@ -93,12 +45,16 @@ class Console:
         self.watched=session.view.get('watched')
         self.selection=session.view.get('selection')
         self.hierarchy_open = False
+        self.log_maximized = False
         self.show_internals = session.view.get('hierarchy_internals', False)
         self.collapsed_modules = set(session.view.get('collapsed_modules', []))
         self.last_pause = ''
+        self.runout = session.view.get('runout', DEFAULT_RUNOUT)
+
     def persist_view(self):
         self.s.view={'viewport':asdict(self.v),'watched':self.watched,'selection':self.selection,
-                     'hierarchy_internals':self.show_internals,'collapsed_modules':sorted(self.collapsed_modules)}
+                     'hierarchy_internals':self.show_internals,'collapsed_modules':sorted(self.collapsed_modules),
+                     'runout':self.runout}
     def names(self):
         if self.watched is not None: return [n for n in self.watched if n in self.s.signals]
         return [n for n,m in self.s.signals.items() if m.get('visible')]
@@ -167,28 +123,66 @@ class Console:
         if not a: return ''
         cmd=a.pop(0).lower(); s=self.s
         s.record_audit('user_command', text=line, cursor=asdict(s.cursor))
-        counts={k:(0,0) for k in ('signals','history','replay','logs','view','tail','help','quit','exit','continue')}
+        counts={k:(0,0) for k in ('signals','history','replay','logs','view','tail','quit','exit','continue')}
         counts.update({k:(1,1) for k in ('get','stop','goto','save','native','speed','zoom','colors','color','ruler')})
-        counts.update({k:(0,1) for k in ('run','step','undo','redo','back','rebuild')})
-        counts.update({k:(2,2) for k in ('set','bits','select','grid')})
+        counts.update({k:(0,1) for k in ('step','undo','redo','back','rebuild','runout','maximize')})
+        counts.update({k:(2,2) for k in ('bits','select','grid')})
         counts.update({'height':(1,2),'format':(1,2),'seek':(1,2),'scroll':(1,2),'watch':(1,10**9),'export':(1,10**9),'periodic':(2,4),'set-periodic':(2,4)})
         if cmd in counts and not counts[cmd][0]<=len(a)<=counts[cmd][1]: raise ValueError(f'Wrong number of arguments for {cmd}; enter help')
         if cmd in ('periodic','set-periodic') and len(a)==3: raise ValueError('Specify both low and high values, or neither')
         if cmd=='export' and len(a)==2: raise ValueError('Specify both start and end, or neither')
         if cmd in ('quit','exit'): raise EOFError
-        if cmd=='help': return HELP
+        if cmd == 'help':
+            return command_help(a)
+        if cmd == 'maximize':
+            mode = a[0].lower() if a else 'toggle'
+            if mode not in ('on', 'off', 'toggle'):
+                raise ValueError('Use maximize [on|off|toggle]')
+            self.log_maximized = not self.log_maximized if mode == 'toggle' else mode == 'on'
+            return ''
         if cmd=='signals':
             return '\n'.join(f'{n:32} {str(m.get("width") or "?"):>4} {m.get("direction","unknown"):8} {"visible" if m.get("visible") else "hidden":8} {"drive" if m.get("writable") else "read":5} {s.get(n)}' for n,m in s.signals.items())+'\n'+'\n'.join(s.warnings)
         if cmd=='get': return f'{a[0]} = {s.get(a[0])}'
-        if cmd=='set': s.set(a[0],a[1]); return f'{a[0]} staged for tick {s.time+1}'
+        if cmd == 'set':
+            if a and a[0].lower() == 'event' and len(a) != 2:
+                return self.schedule_event(a[1:])
+            if len(a) != 2:
+                raise ValueError('Use set NAME VALUE or set event; enter help')
+            s.set(a[0], a[1])
+            return f'{a[0]} staged for tick {s.time + 1}'
         if cmd=='bits': s.set_bits(a[0],a[1]); return f'{a[0]} staged for tick {s.time+1}'
+        if cmd == 'runout':
+            if a:
+                limit = int(a[0])
+                if limit < 1:
+                    raise ValueError('Runout must be at least one tick')
+                self.runout = limit
+            return f'Runout: {self.runout} ticks'
         if cmd in ('run', 'step', 'continue'):
-            result = s.continue_run() if cmd == 'continue' else s.run(self._n(a,0,1))
+            if cmd == 'continue':
+                result = s.continue_run()
+            elif cmd == 'run' and a and a[0].lower() == 'until':
+                result = self.run_until(a[1:])
+            else:
+                if len(a) > 1:
+                    raise ValueError('Use run TICKS or run until TARGET [runout TICKS]')
+                result = s.run(self._n(a, 0, 1))
+            reason = result.get('reason')
             paused = result.get('paused', [])
+            if reason == 'watch':
+                hits = ', '.join(f"{event['name']} ({event['edge']})" for event in result['watch_hits'])
+                message = f'Watch hit at tick {s.time}: {hits}.'
+                if paused:
+                    self.last_pause = message
+                return message
             if paused:
                 names = ', '.join(f"{event['name']} ({event['edge']})" for event in paused)
                 self.last_pause = f"Paused at tick {s.time}: {names}. {result['remaining']} ticks remaining."
                 return self.last_pause
+            if reason == 'checkpoint':
+                return f'Reached checkpoint at tick {s.time}.'
+            if reason == 'runout':
+                return f'Runout reached at tick {s.time}.'
             if result.get('events'):
                 return f"Reached tick {s.time}. Recorded {len(result['events'])} trigger events."
             return self.render()
@@ -261,6 +255,57 @@ class Console:
             return f'Exported {s.export(a[0],start=start,end=end,names=a[3:] or self.names())}'
         raise ValueError(f'Unknown command: {cmd}; enter help')
 
+    def run_until(self, args):
+        limit = self.runout
+        if len(args) >= 2 and args[-2].lower() == 'runout':
+            limit = int(args[-1])
+            args = args[:-2]
+        if args and args[0].lower() == 'watch' and len(args) <= 2:
+            return self.s.run_until(watch=args[1] if len(args) == 2 else None, runout=limit)
+        if len(args) == 1:
+            try:
+                tick = int(args[0])
+            except ValueError:
+                return self.s.run_until(watch=args[0], runout=limit)
+            return self.s.run_until(checkpoint=tick, runout=limit)
+        raise ValueError('Use run until TICK or run until watch [NAME], optionally followed by runout TICKS')
+
+    def schedule_event(self, args):
+        window = {}
+        if len(args) >= 3 and args[0].lower() == 'at':
+            start = int(args[1])
+            action = args[2:]
+            if len(action) >= 2 and action[-2].lower() == 'for':
+                window['duration'] = int(action[-1])
+                action = action[:-2]
+        elif len(args) >= 5 and args[0].lower() == 'from' and args[2].lower() == 'to':
+            start = int(args[1])
+            window['end'] = int(args[3])
+            action = args[4:]
+        else:
+            raise ValueError('Use set event at TICK ACTION [for DURATION] or set event from START to END ACTION')
+
+        if action and action[0].startswith('[') and action[-1].endswith(']'):
+            action = [*action]
+            action[0] = action[0][1:]
+            action[-1] = action[-1][:-1]
+            action = [arg for arg in action if arg]
+        if len(action) >= 3 and action[0].lower() == 'set':
+            _, name, value, *choices = action
+            if value.lower() in ('random', 'random_values', 'random_ranges'):
+                first, last = self.s.schedule_random(name, value, choices, start=start, **window)
+            elif not choices:
+                first, last = self.s.schedule_set(name, value, start=start, **window)
+            else:
+                raise ValueError('Use a single VALUE or a RANDOM, RANDOM_VALUES, or RANDOM_RANGES source')
+        elif len(action) == 5 and action[0].lower() == 'periodic':
+            _, name, half, high, low = action
+            first, last = self.s.schedule_periodic(name, int(half), high, low, start=start, **window)
+        else:
+            raise ValueError('Event action must be set SIGNAL VALUE or periodic SIGNAL HALF HIGH LOW')
+        return (f'Scheduled {name} from tick {first} through {last}' if last is not None
+                else f'Scheduled periodic drive on {name} starting at tick {first}')
+
     def trigger_status(self, name):
         state = self.s.triggers
         event = state.active.get(name)
@@ -316,7 +361,7 @@ def repl(console):
         except KeyboardInterrupt: print('\nInterrupted (use replay if simulator was stopped)')
         except Exception as e: print(f'Error: {e}',file=sys.stderr)
 
-def tui(console):
+def tui(console, *, startup_log=()):
     """Use prompt_toolkit's real editable buffer, history, paste and scrolling."""
     from prompt_toolkit.application import Application
     from prompt_toolkit.layout import ConditionalContainer, Float, FloatContainer, Layout, HSplit, VSplit, Window
@@ -332,15 +377,18 @@ def tui(console):
     import threading
     wave_lexer=WaveLexer()
     wave=TextArea(text='',read_only=True,scrollbar=True,wrap_lines=False,lexer=DynamicLexer(lambda: wave_lexer))
-    log=TextArea(text='Type help for commands.\n',height=10,read_only=True,scrollbar=True,wrap_lines=True)
+    log=TextArea(text='Type help for commands. F12 expands the log.\n',
+                 height=lambda: None if console.log_maximized else 10,
+                 read_only=True,scrollbar=True,wrap_lines=True)
     entry=TextArea(height=1,prompt='rtl> ',multiline=False,history=InMemoryHistory(),completer=WordCompleter(COMMANDS+list(console.s.signals)))
     status={'busy':False,'last_width':0}
     row_signals = []
     row_modules = []
     hierarchy_lexer = WaveLexer()
-    showing_hierarchy = Condition(lambda: console.hierarchy_open)
-    side_by_side = Condition(lambda: console.hierarchy_open and status['last_width'] >= 120)
-    showing_wave = ~showing_hierarchy | side_by_side
+    maximized = Condition(lambda: console.log_maximized)
+    showing_hierarchy = ~maximized & Condition(lambda: console.hierarchy_open)
+    side_by_side = showing_hierarchy & Condition(lambda: status['last_width'] >= 120)
+    showing_wave = ~maximized & (~showing_hierarchy | side_by_side)
 
     def hierarchy_width():
         width = status['last_width']
@@ -490,17 +538,18 @@ def tui(console):
         pause_message = ''
         focus = previous_focus
         if focus == wave.control and not showing_wave():
-            focus = hierarchy.control
+            focus = hierarchy.control if showing_hierarchy() else log.control
         elif focus == hierarchy.control and not showing_hierarchy():
-            focus = wave.control
+            focus = wave.control if showing_wave() else log.control
         event.app.layout.focus(focus)
 
-    def put(area,text,append=False):
-        full=area.text+'\n'+text if append else text
-        # No custom text input implementation; prompt_toolkit owns cursor and buffer.
-        area.buffer.set_document(Document(full,len(full) if append else 0),bypass_readonly=True)
+    def put(area, text, append=False, *, start_at_output=False):
+        prefix = area.text + '\n' if append else ''
+        full = prefix + text
+        cursor = len(prefix) if start_at_output else len(full) if append else 0
+        area.buffer.set_document(Document(full, cursor), bypass_readonly=True)
     def header():
-        return f' RTL LAB | {console.s.project.top} | {"working..." if status["busy"] else "ready"} | F11 hierarchy Ctrl-W focus F8 help F2/F3 pan F4/F5 zoom F6 speed F7 tail F9 colors F10 ruler Ctrl-Q quit '
+        return f' RTL LAB | {console.s.project.top} | {"working..." if status["busy"] else "ready"} | F12 expand log F8 help Ctrl-W focus F11 hierarchy F2/F3 pan F4/F5 zoom F6 speed F7 tail F9 colors F10 ruler Ctrl-Q quit '
     def refresh_pane(area, lexer, rows, render):
         old = area.buffer.document
         old_row = old.cursor_position_row
@@ -528,7 +577,9 @@ def tui(console):
             wave_width = width - hierarchy_width() - 1 if side_by_side() else width
             refresh_pane(wave, wave_lexer, row_signals,
                          lambda: console.render_lines(max(1, wave_width - 1), row_signals=row_signals))
-        if app.layout.has_focus(wave) and (not showing_wave() or showing_hierarchy() and not was_showing_hierarchy):
+        if maximized() and (app.layout.has_focus(wave) or app.layout.has_focus(hierarchy)):
+            app.layout.focus(log)
+        elif app.layout.has_focus(wave) and (not showing_wave() or showing_hierarchy() and not was_showing_hierarchy):
             app.layout.focus(hierarchy)
         elif app.layout.has_focus(hierarchy) and not showing_hierarchy():
             app.layout.focus(wave)
@@ -536,33 +587,43 @@ def tui(console):
         app.invalidate()
     def resize(app):
         if not status['busy'] and app.output.get_size().columns!=status['last_width']: refresh()
+
+    def show_pause():
+        nonlocal pause_message, previous_focus
+        if console.last_pause:
+            previous_focus = app.layout.current_control
+            pause_message = console.last_pause
+            app.layout.focus(pause_control)
+
     def dispatch(line):
         if status['busy'] or menu_name is not None or pause_message: return
-        status['busy']=True; put(log,'> '+line,True); app.invalidate()
+        status['busy'] = True
+        command = line.lower().split(maxsplit=1)[:1]
+        # Toggling the log after opening help should retain the reading position.
+        if command != ['maximize']:
+            put(log, '> ' + line, True)
+        app.invalidate()
+
         def work():
             try: out=console.execute_many(line)
             except EOFError:
                 app.loop.call_soon_threadsafe(app.exit); return
             except BaseException as e: out='Error: '+str(e)
             def done():
-                nonlocal pause_message, previous_focus
                 status['busy']=False
                 if out and not out.startswith(('ticks ', 'Design hierarchy  |')):
-                    put(log,out,True)
+                    put(log, out, True, start_at_output=command == ['help'])
                 elif console.last_pause:
                     put(log,console.last_pause,True)
                 refresh()
-                if console.last_pause:
-                    previous_focus = app.layout.current_control
-                    pause_message = console.last_pause
-                    app.layout.focus(pause_control)
+                show_pause()
             app.loop.call_soon_threadsafe(done)
         threading.Thread(target=work,daemon=True).start()
     def accept(buf):
         if status['busy']: return True
         dispatch(buf.text); return False
     entry.buffer.accept_handler=accept
-    for key,line in [('f2','scroll left'),('f3','scroll right'),('f4','zoom in'),('f5','zoom out'),('f7','tail'),('f8','help'),('f9','colors toggle'),('f10','ruler toggle'),('f11','hierarchy toggle')]:
+    for key,line in [('f2','scroll left'),('f3','scroll right'),('f4','zoom in'),('f5','zoom out'),('f7','tail'),('f8','help'),('f9','colors toggle'),('f10','ruler toggle'),('f11','hierarchy toggle'),('f12','maximize toggle')]:
         def bind(key,line):
             @bindings.add(key)
             def handler(event): dispatch(line)
@@ -581,12 +642,20 @@ def tui(console):
         ConditionalContainer(Window(width=1, char='│'), filter=side_by_side),
         ConditionalContainer(wave, filter=showing_wave),
     ])
-    panes = HSplit([Window(FormattedTextControl(header),height=1),content,Window(height=1,char='─'),log,entry])
+    panes = HSplit([Window(FormattedTextControl(header),height=1),
+                    ConditionalContainer(content, filter=~maximized),
+                    ConditionalContainer(Window(height=1,char='─'), filter=~maximized), log, entry])
     menu_float = Float(popup, width=43, left=0, top=0)
     root = FloatContainer(panes, [menu_float, Float(pause_popup, width=56)])
     layout=Layout(root,focused_element=entry)
     app=Application(layout=layout,key_bindings=bindings,full_screen=True,mouse_support=True,before_render=resize)
-    app.run(pre_run=refresh)
+    def start():
+        if startup_log:
+            put(log, '\n'.join(startup_log), True)
+        refresh()
+        show_pause()
+
+    app.run(pre_run=start)
 
 def _pairs(items):
     out={}
@@ -597,16 +666,27 @@ def _pairs(items):
     return out
 
 def main(argv=None):
-    p=argparse.ArgumentParser(description='Interactive replayable RTL simulation')
+    p=argparse.ArgumentParser(description='Interactive replayable RTL simulation',
+                              epilog=STARTUP_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub=p.add_subparsers(dest='action',required=True)
-    load=sub.add_parser('load'); load.add_argument('sources',nargs='+'); load.add_argument('--top'); load.add_argument('--backend',choices=SIMULATOR_EXECUTABLES); load.add_argument('--root'); load.add_argument('--tick-ps',type=int,default=1000); load.add_argument('--seed',type=int,default=1)
+    load=sub.add_parser('load', help='compile HDL and open a session', epilog=STARTUP_HELP,
+                        formatter_class=argparse.RawDescriptionHelpFormatter)
+    load.add_argument('sources',nargs='+'); load.add_argument('--top'); load.add_argument('--backend',choices=SIMULATOR_EXECUTABLES); load.add_argument('--root'); load.add_argument('--tick-ps',type=int,default=1000); load.add_argument('--seed',type=int,default=1)
     load.add_argument('-I','--include',action='append',default=[]); load.add_argument('--asset',action='append',default=[]); load.add_argument('-D','--define',action='append',default=[]); load.add_argument('--parameter',action='append',default=[]); load.add_argument('--direction',action='append',default=[]); load.add_argument('--env',action='append',default=[]); load.add_argument('--build-arg',action='append',default=[]); load.add_argument('--test-arg',action='append',default=[]); load.add_argument('--plusarg',action='append',default=[])
-    for q in [load,sub.add_parser('restore')]:
-        if q is not load: q.add_argument('file'); q.add_argument('--allow-divergence',action='store_true')
-        q.add_argument('--tui',action='store_true'); q.add_argument('--script',type=Path); q.add_argument('--timeout',type=float,default=120)
+    restore = sub.add_parser('restore', help='resume a saved run bundle', epilog=STARTUP_HELP,
+                             formatter_class=argparse.RawDescriptionHelpFormatter)
+    for q in (load, restore):
+        if q is restore: q.add_argument('file'); q.add_argument('--allow-divergence',action='store_true')
+        mode = q.add_mutually_exclusive_group()
+        mode.add_argument('--tui', action='store_true', help='open the full-screen UI')
+        mode.add_argument('--batch', action='store_true', help='exit at the end of --script without opening a UI')
+        q.add_argument('--script', type=Path, help='run FILE, then open the REPL or --tui unless the script quits')
+        q.add_argument('--timeout', type=float, default=120)
     view=sub.add_parser('view'); view.add_argument('file'); view.add_argument('--start',type=int); view.add_argument('--zoom',type=int); view.add_argument('--magnify',type=int); view.add_argument('--signals',nargs='+'); view.add_argument('--columns',type=int); view.add_argument('--height',type=int); view.add_argument('--format'); view.add_argument('--colors',choices=['on','off'])
     export=sub.add_parser('export'); export.add_argument('file'); export.add_argument('output'); export.add_argument('--start',type=int,default=0); export.add_argument('--end',type=int); export.add_argument('--signals',nargs='+')
     a=p.parse_args(argv)
+    if a.action in ('load', 'restore') and a.batch and a.script is None:
+        p.error('--batch requires --script')
     try:
         if a.action in ('view','export'):
             trace,tick_ps,view_state=Session.read_trace(a.file)
@@ -638,16 +718,31 @@ def main(argv=None):
             s.branch_dir = Path.cwd() / 'branches'
             console=Console(s)
             for w in s.warnings: print('Warning: '+w,file=sys.stderr)
+            startup_log = []
             if a.script:
-                for line in a.script.read_text().splitlines():
-                    if not line.strip(): continue
+                for number, line in enumerate(a.script.read_text().splitlines(), 1):
+                    if not line.strip():
+                        continue
                     try:
-                        out=console.execute_many(line)
-                        if out: print(out)
-                        if console.last_pause: break
-                    except EOFError: break
-            elif a.tui: tui(console)
-            else: repl(console)
+                        out = console.execute(line)
+                    except EOFError:
+                        if startup_log:
+                            print('\n'.join(startup_log))
+                        return 0
+                    except Exception as error:
+                        raise ValueError(f'{a.script}:{number}: {error}') from error
+                    if a.tui:
+                        startup_log.append('> ' + line)
+                        if out and not out.startswith(('ticks ', 'Design hierarchy  |')):
+                            startup_log.append(out)
+                    elif out:
+                        print(out)
+                    if console.last_pause:
+                        break
+            if a.tui:
+                tui(console, startup_log=startup_log)
+            elif not a.batch:
+                repl(console)
         return 0
     except Exception as e: print(str(e),file=sys.stderr); return 1
 

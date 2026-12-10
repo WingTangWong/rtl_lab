@@ -32,7 +32,7 @@ class NativeBackend:
             try:
                 token=secrets.token_hex(24)
                 cfg={'root':str(root),'build':str(self.build),'project':project,
-                     'worker':{'token':token,'port':server.getsockname()[1],'tick_ps':project['tick_ps'],'backend':project['backend']}}
+                     'worker':{'token':token,'port':server.getsockname()[1],'tick_ps':project['tick_ps'],'backend':project['backend'],'seed':project['seed']}}
                 config=self.path/'launch.json'; config.write_text(json.dumps(cfg))
                 env=os.environ.copy(); env.update(project['environment'])
                 self.log_file=self.log_path.open('wb')

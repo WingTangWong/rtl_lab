@@ -1,8 +1,16 @@
-# RTL Lab 0.1.4
+# RTL Lab 0.1.5
 
 A Python-first interactive HDL laboratory: **one library, a command shell, and a terminal waveform workbench.** No custom HDL interpreter, generated DPI wrappers, C++ bindings, or line editor.
 
 **Status:** Early-stage workbench for learning RTL and debugging small designs. Try Icarus first on macOS.
+
+## What's new in 0.1.5
+
+- **Bounded runs.** `run until` waits for a checkpoint or edge watch with a default 5,000-tick budget.
+- **Scheduled stimulus.** `set event` schedules temporary input overrides or periodic drives at specific ticks.
+- **Replayable random stimulus.** Scheduled set events accept `RANDOM`, `RANDOM_VALUES`, and `RANDOM_RANGES` for single-bit inputs and buses. Choices can use duplicates or explicit weights, and the project seed reproduces draws on replay and restore.
+- **Startup scripts.** `load --script FILE` and `restore --script FILE` run commands before opening the REPL or TUI. Use `--batch` or end the script with `quit` when it should exit.
+- **Command help and expanded log.** `help COMMAND` shows syntax and examples. F12 or `maximize` expands or restores the TUI command and log area.
 
 ## What's new in 0.1.4
 
@@ -135,7 +143,11 @@ export counter-slice.json 10 40 clk count
 export counter-slice.vcd 10 40 clk count
 ```
 
-TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 toggle colors, F10 toggle ruler, F11 design hierarchy, Ctrl-W focus panes, Ctrl-Q quit.
+TUI keys: F2/F3 pan, F4/F5 zoom, F6 cycle scroll speed, F7 follow, F8 help, F9 toggle colors, F10 toggle ruler, F11 design hierarchy, F12 expand or restore the log, Ctrl-W focus panes, Ctrl-Q quit.
+
+### Reading help in the TUI
+
+Press **F8** for the command list, or enter `help COMMAND` for syntax and examples. Try `help run until`, `help set event`, `help random`, or `help script`. Press **F12** or enter `maximize` to expand the command and log area. Press F12 again to restore the waveform or hierarchy. Use **Ctrl-W** to focus the log, then use the arrow keys or Page Up and Page Down to read long output.
 
 ### Design hierarchy
 
@@ -206,6 +218,53 @@ trigger history clock_edges
 - Press Enter on an event row to see its status, read its event history, clear it, or continue a paused run. `trigger clear NAME` clears the status and keeps the marks. `continue` runs the remaining ticks and can pause again.
 - A fresh `run N` clears triggered statuses and replaces the previous run's remaining ticks. Clearing a status keeps the prior events. `trigger remove NAME` disarms the trigger and preserves its recorded events.
 - Trigger setup and clearing are journaled. Seeking, replaying, and restoring a bundle reconstruct the events and pause state at the active cursor. Trigger events are also included in JSON trace exports.
+
+### Run until a checkpoint or watch
+
+```text
+run until 1320
+run until 1320 runout 1000
+trigger add overflow rise log rollover
+run until watch rollover
+run until watch
+runout 8000
+```
+
+A checkpoint is an absolute simulation tick. A watch is an edge trigger configured with `trigger add`. `run until watch NAME` stops on the next hit for that watch, including watches configured to log. Omit the name to wait for any configured trigger. The default runout is **5000 ticks from the current cursor**. Set it with `runout N` or override it for one command with `runout N` at the end of that command. A different pause trigger can interrupt the run first. Use `continue` to resume the same target with the remaining tick budget.
+
+### Schedule input events
+
+```text
+set event at 1320 set rst_n 0 for 5
+set event from 1320 to 1324 set rst_n 0
+set event at 1400 periodic en_n 2 1 0 for 10
+set event from 1400 to 1409 periodic en_n 2 1 0
+```
+
+Schedule events on future ticks and known writable inputs. The two reset commands above are equivalent forms, with tick 1324 included. Scheduled periodic drives start at the supplied high value, switch to the low value after `HALF` ticks, and continue alternating. The two periodic examples are also equivalent.
+
+A finite event temporarily overrides the input. On the tick after the event ends, the underlying drive resumes, including the phase of any ordinary periodic drive. When finite events overlap on one input, the most recently scheduled active event takes precedence. An `at` periodic event without `for` starts an ongoing drive at that tick. An ordinary `set`, `periodic`, or `stop` can replace it after it starts.
+
+Scheduled events and the actual ticks advanced by bounded runs are journaled, so replay, time travel, and run bundle restore reproduce them.
+
+#### Random values for scheduled events
+
+Put a random value source where the `VALUE` would go in a scheduled `set`:
+
+```text
+set event at 100 set en RANDOM 0 1 for 50
+set event at 100 set en RANDOM 0 1 X Z U for 50
+set event at 100 set en RANDOM 0 0 0 1 1 for 50
+set event from 100 to 149 set en RANDOM 0:30 1:70
+set event at 100 set data RANDOM_VALUES 456 1241 9 33 for 50
+set event from 100 to 149 set data RANDOM_RANGES 120 990
+```
+
+Every tick in the event gets an independent draw. Repeating a value increases its odds, so the third example has a 3:2 bias toward zero. Explicit weights must all be nonnegative, sum to at most 100, and include a positive weight. A total below 100 is scaled proportionally. The weights are probabilities, so a short run can differ from the expected split.
+
+`RANDOM_VALUES` chooses from the listed integers. `RANDOM_RANGES` draws uniformly between the two inclusive bounds. Integer values must fit the destination width. A single logic-state token such as `Z` fills every bit of a bus. The observed states depend on the simulator. For example, NVC preserves VHDL `U`, while Icarus displays it as `X`.
+
+Set the project seed with `rtl-lab load SOURCE --seed N` to choose a different sequence. Replay and bundle restore regenerate the same draws, including after a bounded run or seek. Enter `help random` for syntax and examples.
 
 ## 5. Portable run bundles
 
@@ -278,10 +337,32 @@ with Session.load(['rtl/pkg.sv', 'rtl/top.sv'], root='.', top='top',
 
 The initial bundle captures these source bytes. Rebuild from edited original files with `sim.rebuild()`; after restoring a bundle, explicitly provide the source root when rebuilding against edited disk files.
 
-Batch mode (same command syntax, no TUI):
+### Startup scripts and batch mode
+
+Use `--script FILE` with `load` or `restore` to run one RTL Lab command per line before opening the interactive prompt. Add `--tui` to open the full-screen UI at the resulting tick, with the script's commands and results in the log pane.
 
 ```sh
-rtl-lab load examples/counter.sv --script examples/counter.commands
+rtl-lab load examples/counter.sv --script warmup.commands --tui
+rtl-lab restore counter.rtlrun --script warmup.commands --tui
+```
+
+For example, a `warmup.commands` file could reset the counter, start its clock, and advance to tick 50:
+
+```text
+set rst 1
+set en 0
+periodic clk 5
+run 10
+set rst 0
+set en 1
+watch clk rst en count
+run until 50
+```
+
+A pause trigger stops the startup script and opens the UI at the hit. Remaining script lines are skipped. Use `continue` to resume the paused simulation run. Include `quit` in the script to exit immediately, optionally after `save FILE.rtlrun`. Use `--batch` to exit at the end of a script even if it has no `quit`.
+
+```sh
+rtl-lab load examples/counter.sv --script examples/counter.commands --batch
 ```
 
 ## 7. Internal layout
@@ -291,11 +372,13 @@ rtl_lab/
 ├── session.py     # public module interface, journal, cursor, bundles
 ├── backend.py     # isolated runner process, socket protocol, full diagnostics
 ├── launch.py      # standard Cocotb runner, simulator flags, source metadata
-├── worker.py      # resident Cocotb coroutine, handles, drives, timing
+├── worker.py      # resident Cocotb coroutine, signal handles, timing
+├── stimulus.py    # periodic drives, scheduled overrides, seeded random draws
 ├── metadata.py    # static ports and compiler-reported connections
 ├── hierarchy.py   # terminal module boxes and net connections
 ├── wave.py        # sparse trace, viewport, CSV/JSON/VCD slice exports
-└── cli.py         # standard prompt-toolkit REPL and TUI
+├── cli.py         # prompt-toolkit REPL and TUI
+└── cli_help.py    # command reference and examples
 ```
 
 Architecture:
@@ -323,7 +406,7 @@ python -m pytest -q
 python -m pytest -q tests/test_native.py
 ```
 
-Core tests cover replay, navigation, branch archives, bundle restore, waveform display, and trigger state. The 0.1.4 suite passed 33 tests on macOS, including native tests with Icarus, Verilator, and NVC. The GHDL case was skipped because GHDL was unavailable. Live Icarus TUI checks exercised navigation undo and redo, branch logging, module folding, live pin updates, and resizing the side-by-side view.
+Core tests cover replay, navigation, branch archives, waveform display, triggers, startup scripts, and scheduled stimulus. The 0.1.5 suite passed 49 tests on macOS, including native tests with Icarus, Verilator, and NVC. The GHDL case was skipped because GHDL was unavailable. Native random-stimulus tests verify bus values and replay with Icarus and NVC.
 
 The deliberately conservative initial implementation samples every signal every tick. This is appropriate for educational designs but not optimized for large designs or millisecond runs at picosecond precision. Undo currently restarts and recompiles rather than using simulator-specific native checkpoints. Native backends, parser coverage, TUI focus behavior, and raw trace output must be exercised on the target host before calling this production ready.
 

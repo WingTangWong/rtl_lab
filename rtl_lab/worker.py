@@ -7,6 +7,7 @@ from cocotb.handle import LogicObject, LogicArrayObject, IntegerObject, Hierarch
 from cocotb.triggers import Timer, ReadOnly
 from .backend import VHDL_BACKENDS
 from .triggers import matching_edges
+from .stimulus import Stimulus
 
 @cocotb.test()
 async def resident(dut):
@@ -56,20 +57,16 @@ async def resident(dut):
     tick_ps=spec['tick_ps']
     try:
         await ReadOnly()
-        current=snapshot(); tick=0; pending={}; periodic={}
+        current=snapshot(); tick=0; stimulus=Stimulus(spec['seed'])
         send({'ok':True,'token':spec['token'],'signals':signals,'values':current,'warnings':warnings,'hierarchy':spec.get('hierarchy', []),'time':tick})
         while True:
             cmd=receive(); op=cmd['op']
             try:
                 if op=='close': send({'ok':True}); return
-                if op in ('set','periodic','stop'):
+                if op in ('set', 'periodic', 'stop', 'schedule'):
                     n=cmd['name']
-                    if n not in signals or not signals[n]['writable']: raise ValueError(f'{n}: not a visible input/inout')
-                    if op=='set': periodic.pop(n,None); pending[n]=cmd['value']
-                    elif op=='stop': periodic.pop(n,None); pending.pop(n,None)
-                    else:
-                        periodic[n]={'next':tick+1+cmd['half'],'half':cmd['half'],'low':cmd['low'],'high':cmd['high'],'is_high':False}
-                        pending[n]=cmd['low']
+                    if n not in signals or not signals[n]['writable']: raise ValueError(f'{n}: not a known input/inout')
+                    stimulus.command(cmd, tick)
                     send({'ok':True,'time':tick}); continue
                 if op!='run': raise ValueError(f'unknown worker operation {op}')
                 changes=[]; break_on=cmd.get('break_on', {})
@@ -77,12 +74,8 @@ async def resident(dut):
                     # Leave read-only phase; apply writes at the next tick, then sample
                     # once all HDL delta cycles for that time slot have settled.
                     await Timer(tick_ps,unit='ps'); tick+=1
-                    for n,p in periodic.items():
-                        if tick==p['next']:
-                            p['is_high']=not p['is_high']; p['next']+=p['half']
-                            pending[n]=p['high'] if p['is_high'] else p['low']
-                    for n,v in pending.items(): drive(n,v)
-                    pending.clear()
+                    for name, value in stimulus.writes(tick, current).items():
+                        drive(name, value)
                     await ReadOnly()
                     values=snapshot(); diff={n:v for n,v in values.items() if current.get(n)!=v}
                     if diff: changes.append([tick,diff])

@@ -6,27 +6,25 @@ import pytest
 from rtl_lab import Session, Project, Cursor, Trace, Viewport
 from rtl_lab.cli import Console
 from rtl_lab.backend import BackendError
+from rtl_lab.stimulus import Stimulus
 
 class FakeBackend:
     instances=[]
     def __init__(self,project,files,timeout):
         if b'BROKEN' in files['counter.sv']: raise BackendError('bad RTL')
-        self.closed=False; self.t=0; self.pending={}; self.clocks={}; self.value={'clk':'0','rst':'0','en':'0','count':'0000','next_count':'0001'}
+        self.closed=False; self.t=0; self.stimulus=Stimulus(project['seed']); self.value={'clk':'0','rst':'0','en':'0','count':'0000','next_count':'0001'}
         self.increment=2 if b'PLUS2' in files['counter.sv'] else 1
         self.initial={'signals':{n:{'kind':'logic','width':1 if n in ('clk','rst','en') else 4,'direction':'input' if n in ('clk','rst','en') else 'output' if n=='count' else 'internal','visible':True,'writable':n in ('clk','rst','en')} for n in self.value},'values':dict(self.value),'warnings':[]}
         self.instances.append(self)
     def request(self,c):
-        op=c['op']; n=c.get('name')
-        if op=='set': self.clocks.pop(n,None); self.pending[n]=c['value']
-        elif op=='periodic': self.clocks[n]=[self.t+1+c['half'],c['half'],c['low'],c['high'],False]; self.pending[n]=c['low']
-        elif op=='stop': self.clocks.pop(n,None); self.pending.pop(n,None)
+        op=c['op']
+        if op in ('set', 'periodic', 'stop', 'schedule'):
+            self.stimulus.command(c, self.t)
         elif op=='run':
             changes=[]
             for _ in range(c['ticks']):
                 before=dict(self.value); self.t+=1
-                for n,p in self.clocks.items():
-                    if self.t==p[0]: p[0]+=p[1]; p[4]=not p[4]; self.pending[n]=p[3] if p[4] else p[2]
-                self.value.update(self.pending); self.pending.clear()
+                self.value.update(self.stimulus.writes(self.t, before))
                 if before['clk']=='0' and self.value['clk']=='1':
                     q=int(self.value['count'],2)
                     if self.value['rst']=='1': q=0
@@ -242,3 +240,207 @@ def test_failed_branch_archive_keeps_current_cursor_and_future(session, tmp_path
     assert session.time == 8 and session.can_redo
     session.undo()
     assert session.time == 25
+
+
+def test_run_until_checkpoint_watch_and_runout(session):
+    s = session
+    c = Console(s)
+    assert c.execute('runout') == 'Runout: 5000 ticks'
+    assert c.execute('run until 2') == 'Reached checkpoint at tick 2.'
+    assert c.execute('run until 10 runout 3') == 'Runout reached at tick 5.'
+    assert c.execute('runout 6') == 'Runout: 6 ticks'
+    with pytest.raises(ValueError, match='before the current tick'):
+        c.execute('run until 4')
+    with pytest.raises(ValueError, match='No watches'):
+        c.execute('run until watch')
+    c.execute('trigger add clk rise log rising')
+    c.execute('trigger add clk fall pause falling')
+    c.execute('periodic clk 2')
+    assert c.execute('run until watch rising') == 'Watch hit at tick 8: rising (rise).'
+    assert s.journal[-1]['ticks'] == 3 and s.journal[-1]['runout'] == 6
+    assert not c.last_pause
+    assert 'Paused at tick 10' in c.execute('run until watch rising')
+    assert s.triggers.remaining == 4
+    assert s.triggers.until == {'watch': 'rising'}
+    assert s.replay()
+    assert c.execute('continue') == 'Watch hit at tick 12: rising (rise).'
+    assert s.triggers.remaining == 0
+    assert c.execute('run until watch') == 'Watch hit at tick 14: falling (fall).'
+    assert c.last_pause and s.triggers.remaining == 0
+
+
+def test_scheduled_overrides_replay_and_restore(session, tmp_path):
+    s = session
+    c = Console(s)
+    c.execute('set rst 1')
+    assert c.execute('SET EVENT AT 3 [set rst 0] FOR 3').endswith('tick 3 through 5')
+    c.execute('set event from 4 to 4 set rst 1')
+    c.execute('set event from 3 to 7 periodic en 2 1 0')
+    c.execute('set event at 5 periodic clk 2 1 0')
+    c.execute('run until 4')
+    path = s.save(tmp_path / 'scheduled.rtlrun')
+    with Session.restore(path, backend_factory=FakeBackend) as restored:
+        restored.run_until(checkpoint=9)
+        assert restored.trace.changes['rst'] == [[0, '0'], [1, '1'], [3, '0'], [4, '1'], [5, '0'], [6, '1']]
+        assert restored.trace.changes['en'] == [[0, '0'], [3, '1'], [5, '0'], [7, '1'], [8, '0']]
+        assert restored.trace.changes['clk'] == [[0, '0'], [5, '1'], [7, '0'], [9, '1']]
+        assert restored.replay()
+        restored.stop('clk')
+        restored.run(3)
+        assert restored.get('clk') == '1'
+        restored.seek_time(6)
+        assert restored.get('rst') == '1' and restored.get('en') == '0'
+        restored.undo()
+        assert restored.time == 12
+
+
+def test_scheduled_periodic_restores_background_clock_phase(session):
+    s = session
+    s.periodic('clk', 2)
+    s.schedule_periodic('clk', 1, 1, 0, start=4, duration=4)
+    s.run(10)
+    assert s.trace.changes['clk'] == [[0, '0'], [3, '1'], [5, '0'], [6, '1'], [7, '0'], [8, '1'], [9, '0']]
+    journal = list(s.journal)
+    with pytest.raises(ValueError, match='after the current tick'):
+        s.schedule_set('clk', 1, start=10, duration=1)
+    with pytest.raises(ValueError, match='at or after its start'):
+        s.schedule_set('clk', 1, start=12, end=11)
+    with pytest.raises(ValueError, match='require a duration'):
+        s.schedule_set('clk', 1, start=12)
+    assert s.journal == journal
+
+
+@pytest.mark.parametrize('tui', [False, True])
+def test_startup_script_hands_warmed_session_to_ui(monkeypatch, session, tmp_path, tui):
+    from rtl_lab import cli
+
+    script = tmp_path / 'warmup.commands'
+    script.write_text('# warmup\nset rst 1\nset event at 8 set rst 0 for 2\nrun until 5\n')
+    monkeypatch.setattr(cli.Session, 'load', lambda *args, **kwargs: session)
+    opened = []
+
+    def open_ui(console, *, startup_log=()):
+        opened.append(console.s.time)
+        assert console.s.get('rst') == '1'
+        if tui:
+            assert 'Reached checkpoint at tick 5.' in startup_log
+        console.execute('run until 8')
+        assert console.s.get('rst') == '0'
+
+    monkeypatch.setattr(cli, 'tui' if tui else 'repl', open_ui)
+    flags = ['--tui'] if tui else []
+    assert cli.main(['load', 'counter.sv', '--script', str(script), *flags]) == 0
+    assert opened == [5]
+
+
+def test_restore_startup_script_stops_at_pause(monkeypatch, session, tmp_path):
+    from rtl_lab import cli
+
+    session.periodic('clk', 2)
+    session.add_trigger('clk', 'rise', 'pause', 'edge')
+    session.run(1)
+    script = tmp_path / 'pause.commands'
+    script.write_text('run 10\nrun 1\n')
+    monkeypatch.setattr(cli.Session, 'restore', lambda *args, **kwargs: session)
+    opened = []
+
+    def open_ui(console, *, startup_log):
+        opened.append(console.s.time)
+        assert console.last_pause in startup_log
+        assert '> run 1' not in startup_log
+        assert console.s.triggers.remaining == 8
+
+    monkeypatch.setattr(cli, 'tui', open_ui)
+    assert cli.main(['restore', 'counter.rtlrun', '--script', str(script), '--tui']) == 0
+    assert opened == [3]
+
+
+@pytest.mark.parametrize(('flags', 'quit'), [(['--batch'], ''), (['--tui'], 'quit\n')])
+def test_startup_script_can_save_and_exit(monkeypatch, session, tmp_path, flags, quit):
+    from rtl_lab import cli
+
+    script = tmp_path / 'batch.commands'
+    bundle = tmp_path / 'saved.rtlrun'
+    script.write_text(f'run 4\nsave "{bundle}"\n{quit}')
+    monkeypatch.setattr(cli.Session, 'load', lambda *args, **kwargs: session)
+
+    def unexpected_ui(*args, **kwargs):
+        pytest.fail('Script should have exited without opening an interface')
+
+    monkeypatch.setattr(cli, 'tui', unexpected_ui)
+    monkeypatch.setattr(cli, 'repl', unexpected_ui)
+    assert cli.main(['load', 'counter.sv', '--script', str(script), *flags]) == 0
+    trace, _, _ = Session.read_trace(bundle)
+    assert trace.end == 4
+
+
+def test_command_help_has_examples_and_startup_guidance(session):
+    from rtl_lab.cli_help import COMMANDS
+
+    console = Console(session)
+    assert 'help COMMAND' in console.execute('help')
+    for command in COMMANDS:
+        assert 'Examples' in console.execute(f'help {command}')
+    assert '5000 ticks' in console.execute('help run until')
+    assert 'for 5' in console.execute('help set event')
+    assert '--batch' in console.execute('help script')
+    assert 'F12' in console.execute('help maximize')
+    with pytest.raises(ValueError, match='No help for'):
+        console.execute('help nonsense')
+
+
+@pytest.mark.parametrize('args', [[], ['load'], ['restore']])
+def test_cli_help_explains_startup_and_batch(args, capsys):
+    from rtl_lab.cli import main
+
+    with pytest.raises(SystemExit) as result:
+        main([*args, '--help'])
+    assert result.value.code == 0
+    output = capsys.readouterr().out
+    assert '--script warmup.commands --tui' in output
+    assert '--batch' in output and 'quit to save and exit' in output
+
+
+def test_seeded_random_events_survive_overlap_and_restore(session, tmp_path):
+    s = session
+    c = Console(s)
+    c.execute('set event at 1 set en RANDOM 0:3 1:7 for 4000')
+    c.execute('set event from 100 to 120 set en Z')
+    assert s.journal[0]['action']['weights'] == [3, 7]
+    s.run(110)
+    bundle = s.save(tmp_path / 'random.rtlrun')
+    s.run(3891)
+    assert s.time == 4001
+    assert all(s.trace.value('en', tick) == 'Z' for tick in range(100, 121))
+    assert s.trace.value('en', 4001) == '0'
+    ones = sum(s.trace.value('en', tick) == '1' for tick in range(121, 4001))
+    assert .66 < ones / 3880 < .74
+    assert s.replay()
+
+    with Session.restore(bundle, backend_factory=FakeBackend) as restored:
+        restored.run_until(checkpoint=4001)
+        assert restored.trace.as_dict() == s.trace.as_dict()
+
+
+def test_random_lists_and_weight_validation(session):
+    s = session
+    c = Console(s)
+    c.execute('set event from 1 to 2400 set en RANDOM 0 0 0 1 1')
+    c.execute('SET EVENT AT 2401 [set en RANDOM 0 1 x z u] FOR 80')
+    s.run(2481)
+    ones = sum(s.trace.value('en', tick) == '1' for tick in range(1, 2401))
+    assert .36 < ones / 2400 < .44
+    assert {s.trace.value('en', tick) for tick in range(2401, 2481)} == {'0', '1', 'X', 'Z', 'U'}
+    journal = list(s.journal)
+    for expression, error in [
+        ('RANDOM 0:40 1:61', 'at most 100'),
+        ('RANDOM 0:-1 1:90', 'nonnegative'),
+        ('RANDOM 0:0 1:0', 'more than 0'),
+        ('RANDOM 0:30 1', 'every RANDOM choice'),
+        ('RANDOM_VALUES X 1', 'must be an integer'),
+        ('RANDOM_RANGES 2 1', 'LOW must be at or below HIGH'),
+        ('RANDOM_RANGES 0 2', 'does not fit unsigned 1 bits'),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            c.execute(f'set event at 2482 set en {expression} for 2')
+    assert s.journal == journal

@@ -14,11 +14,14 @@ import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from datetime import datetime, timezone
+from fractions import Fraction
+from math import gcd, lcm
 from .backend import NativeBackend, BackendError, SIMULATOR_EXECUTABLES, VHDL_BACKENDS
 from .wave import Trace
 from .triggers import is_trigger_signal, matching_edges
 
 FORMAT=1
+DEFAULT_RUNOUT = 5000
 DIRECTIONS={'input','output','inout','internal','ref','unknown'}
 ENV_KEYS=('LANG','LC_ALL','LC_CTYPE','TZ','PYTHONHASHSEED')
 TOOL_ENV=('PATH','VERILATOR_ROOT','GHDL_PREFIX','CC','CXX','CFLAGS','CXXFLAGS','LDFLAGS','SDKROOT','MACOSX_DEPLOYMENT_TARGET','COCOTB_TRUST_INERTIAL_WRITES')
@@ -121,6 +124,7 @@ class TriggerState:
     rules: dict = field(default_factory=dict)
     active: dict = field(default_factory=dict)
     remaining: int = 0
+    until: dict | None = None
 
 
 class Session:
@@ -207,8 +211,13 @@ class Session:
         if op != 'run':
             return b.request(cmd)
 
-        break_on = {name: rule for name, rule in trigger_state.rules.items()
-                    if live and rule['action'] == 'pause'}
+        until = cmd.get('until')
+        watch_target = until is not None and 'watch' in until
+        watch = until['watch'] if watch_target else None
+        break_on = {
+            name: rule for name, rule in trigger_state.rules.items()
+            if live and (rule['action'] == 'pause' or watch_target and watch in (None, name))
+        }
         request = {'op': 'run', 'ticks': cmd['ticks']}
         if break_on and not getattr(b, 'supports_edge_breaks', False):
             # Backends without native edge breaks can still advance one tick at a time.
@@ -244,9 +253,19 @@ class Session:
         tr.events.extend(events)
         paused = [event for event in events if event['action'] == 'pause' and event['tick'] == tr.end]
         trigger_state.active = active
-        trigger_state.remaining = cmd.get('requested', cmd['ticks']) - (tr.end - start) if paused else 0
+        watch_hits = [event for event in events if watch_target and watch in (None, event['name'])
+                      and event['tick'] == tr.end]
+        reached_checkpoint = until is not None and until.get('checkpoint') == tr.end
+        reached_target = bool(watch_hits) or reached_checkpoint
+        trigger_state.remaining = (
+            cmd.get('requested', cmd['ticks']) - (tr.end - start) if paused and not reached_target else 0
+        )
+        trigger_state.until = until if trigger_state.remaining else None
         if events:
             result.update(events=events, paused=paused, remaining=trigger_state.remaining)
+        if until is not None:
+            reason = 'watch' if watch_hits else 'checkpoint' if reached_checkpoint else 'pause' if paused else 'runout'
+            result.update(reason=reason, watch_hits=watch_hits)
         return result
 
     def _prefix(self,cursor):
@@ -318,6 +337,108 @@ class Session:
     def run(self,ticks=1): return self._record({'op':'run','ticks':_count(ticks)})
     step=run
 
+    def run_until(self, *, checkpoint=None, watch=None, runout=DEFAULT_RUNOUT):
+        """Advance within runout ticks to an absolute tick or a named/new watch hit."""
+        limit = _count(runout, 'runout')
+        if checkpoint is not None:
+            if watch is not None:
+                raise ValueError('Choose a checkpoint or a watch')
+            _count(checkpoint, 'checkpoint', allow_zero=True)
+            if checkpoint < self.time:
+                raise ValueError(f'Checkpoint {checkpoint} is before the current tick {self.time}')
+            if checkpoint == self.time:
+                return {'time': self.time, 'reason': 'checkpoint', 'watch_hits': []}
+            until = {'checkpoint': checkpoint}
+            limit = min(limit, checkpoint - self.time)
+        else:
+            if watch is not None and watch not in self.triggers.rules:
+                raise ValueError(f'No watch named {watch!r}; use trigger status')
+            if not self.triggers.rules:
+                raise ValueError('No watches configured; use trigger add before run until watch')
+            until = {'watch': watch}
+        return self._record({'op': 'run', 'ticks': limit, 'until': until, 'runout': runout})
+
+    def _schedule(self, name, start, action, *, duration=None, end=None):
+        _count(start, 'start tick', allow_zero=True)
+        if start <= self.time:
+            raise ValueError(f'Event start must be after the current tick {self.time}')
+        if duration is not None:
+            if end is not None:
+                raise ValueError('Specify duration or end tick')
+            end = start + _count(duration, 'duration') - 1
+        if end is not None:
+            _count(end, 'end tick', allow_zero=True)
+            if end < start:
+                raise ValueError('Event end must be at or after its start')
+        elif action['op'] != 'periodic':
+            raise ValueError('Set events require a duration or an end tick')
+        self._record({'op': 'schedule', 'name': name, 'start': start, 'end': end, 'action': action})
+        return start, end
+
+    def schedule_set(self, name, value, *, start, duration=None, end=None):
+        action = {'op': 'set', 'value': self._normalize(name, value)}
+        return self._schedule(name, start, action, duration=duration, end=end)
+
+    def schedule_random(self, name, source, values, *, start, duration=None, end=None):
+        """Schedule independent, seeded samples from choices or an integer range."""
+        source = source.lower()
+        values = list(values)
+        if not values:
+            raise ValueError('Random value sources need at least one value')
+
+        def integer(token):
+            token = str(token).replace('_', '')
+            base = 0 if token.lower().lstrip('+-').startswith(('0x', '0b', '0o')) else 10
+            try:
+                return int(token, base)
+            except ValueError:
+                raise ValueError(f'{token!r} must be an integer for {source.upper()}') from None
+
+        action = {'op': 'random'}
+        if source == 'random_ranges':
+            if len(values) != 2:
+                raise ValueError('Use RANDOM_RANGES LOW HIGH')
+            low, high = map(integer, values)
+            if low > high:
+                raise ValueError('Random range LOW must be at or below HIGH')
+            self._normalize(name, low)
+            self._normalize(name, high)
+            meta = self.signals[name]
+            action.update(low=low, high=high, width=meta['width'] if meta['kind'] == 'logic' else None)
+        elif source == 'random_values':
+            action['values'] = [self._normalize(name, integer(token)) for token in values]
+        elif source == 'random':
+            entries = [str(token).rpartition(':') for token in values]
+            if any(separator for _, separator, _ in entries):
+                if not all(separator for _, separator, _ in entries):
+                    raise ValueError('Specify weights for every RANDOM choice or omit all weights')
+                try:
+                    weights = [Fraction(weight) for _, _, weight in entries]
+                except (ValueError, ZeroDivisionError):
+                    raise ValueError('Random weights must be nonnegative percentages') from None
+                if any(weight < 0 for weight in weights) or not 0 < sum(weights) <= 100:
+                    raise ValueError('Random weights must be nonnegative and total more than 0 and at most 100')
+                scale = lcm(*(weight.denominator for weight in weights))
+                counts = [int(weight * scale) for weight in weights]
+                divisor = gcd(*counts)
+                action['weights'] = [count // divisor for count in counts]
+                values = [value for value, _, _ in entries]
+            meta = self.signals.get(name, {})
+            if meta.get('kind') == 'logic':
+                # A named line state applies to all bits. Full mixed-state
+                # vectors can still be supplied when they match the bus width.
+                values = [token * meta['width'] if len(token) == 1 and token in 'XZUWLH-' else token
+                          for token in (str(value).upper() for value in values)]
+            action['values'] = [self._normalize(name, token) for token in values]
+        else:
+            raise ValueError('Use RANDOM, RANDOM_VALUES, or RANDOM_RANGES')
+        return self._schedule(name, start, action, duration=duration, end=end)
+
+    def schedule_periodic(self, name, half_period, high, low, *, start, duration=None, end=None):
+        action = {'op': 'periodic', 'half': _count(half_period, 'half-period'),
+                  'high': self._normalize(name, high), 'low': self._normalize(name, low), 'high_first': True}
+        return self._schedule(name, start, action, duration=duration, end=end)
+
     def add_trigger(self, signal, edge, action, name=None):
         meta = self.signals.get(signal, {})
         if not is_trigger_signal(meta):
@@ -343,6 +464,8 @@ class Session:
     def continue_run(self):
         if not self.triggers.remaining:
             raise ValueError('No paused run has ticks remaining')
+        if self.triggers.until is not None:
+            return self.run_until(runout=self.triggers.remaining, **self.triggers.until)
         return self.run(self.triggers.remaining)
 
     def get(self,name):
